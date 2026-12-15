@@ -338,6 +338,15 @@ func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
 	}))
 
 	// P02/P03/P04/P05: Enterprise Package Upload, Security Analysis, Mandatory Admin Approval & Revoke
+	mux.HandleFunc("GET /api/plugins-management/v1/packages/versions", requireAuth(CapCatalogRead, CapCatalogPublish, CapRequestReview)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		items, err := store.ListPackageVersions(caller.TenantID, strings.TrimSpace(r.URL.Query().Get("plugin_key")))
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": len(items)})
+	}))
+
 	mux.HandleFunc("POST /api/plugins-management/v1/packages/upload", requireAuth(CapCatalogPublish)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
 		kind := strings.TrimSpace(r.URL.Query().Get("kind"))
 		if kind == "" {
@@ -400,6 +409,19 @@ func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
 	}))
 
 	// F01/F02: Versioned Workflows & Instances
+	mux.HandleFunc("GET /api/plugins-management/v1/workflows/definitions", requireAuth(CapPolicyManage, CapRequestReview)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		bType := strings.TrimSpace(r.URL.Query().Get("business_type"))
+		if bType == "" {
+			bType = WorkflowBusinessPluginPublish
+		}
+		active, err := store.GetActiveWorkflowDefinition(caller.TenantID, bType)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, active)
+	}))
+
 	mux.HandleFunc("POST /api/plugins-management/v1/workflows/definitions", requireAuth(CapPolicyManage)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
 		var def WorkflowDefinition
 		if err := json.NewDecoder(r.Body).Decode(&def); err != nil {

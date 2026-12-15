@@ -14,6 +14,9 @@ const COPY = {
     tabSkill: "Skill",
     tabMCP: "MCP",
     tabSaaS: "SaaS",
+    tabVersions: "企业包与版本",
+    tabWebTools: "联网工具",
+    tabWorkflows: "审批工作流",
     tabAudit: "审计记录",
     policyBtn: "接入策略",
     previewBtn: "权限预览",
@@ -53,6 +56,9 @@ const COPY = {
     tabSkill: "Skills",
     tabMCP: "MCP",
     tabSaaS: "SaaS",
+    tabVersions: "Packages & Versions",
+    tabWebTools: "Web Tools",
+    tabWorkflows: "Workflows",
     tabAudit: "Audit log",
     policyBtn: "Access policy",
     previewBtn: "Access preview",
@@ -92,6 +98,9 @@ const COPY = {
     tabSkill: "Skill",
     tabMCP: "MCP",
     tabSaaS: "SaaS",
+    tabVersions: "企業パッケージ",
+    tabWebTools: "Webツール",
+    tabWorkflows: "ワークフロー",
     tabAudit: "監査ログ",
     policyBtn: "接続ポリシー",
     previewBtn: "権限プレビュー",
@@ -385,9 +394,12 @@ export function mountPraxisPluginsModule(container, host) {
     const tabs = [
       ["all", t.tabAll],
       ["pending", t.tabPending],
+      ["versions", t.tabVersions],
       ["skill", t.tabSkill],
       ["mcp", t.tabMCP],
       ["saas", t.tabSaaS],
+      ["webtools", t.tabWebTools],
+      ["workflows", t.tabWorkflows],
       ["audit", t.tabAudit],
     ];
     const bar = el("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap" } },
@@ -418,7 +430,140 @@ export function mountPraxisPluginsModule(container, host) {
     });
 
     try {
-      if (activeTab === "pending") {
+      if (activeTab === "versions") {
+        // P02/P03/P04/P05: Enterprise Package Upload + Security Reports + Admin Approval
+        let uploadKind = "skill";
+        let updatePolicy = "notify";
+        const fileInput = el("input", { type: "file", accept: ".zip" });
+        const uploadBar = el("div", { style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap", padding: "14px 16px", borderBottom: "1px solid #e2e8f0", background: "#f8fafc" } },
+          el("select", { style: { padding: "6px 8px", borderRadius: "6px", border: "1px solid #cbd5e1", fontSize: "13px" }, onChange: (e) => { uploadKind = e.target.value; } },
+            el("option", { value: "skill" }, "独立 Skill ZIP (SKILL.md)"),
+            el("option", { value: "plugin_bundle" }, "插件包 ZIP (plugin.json)"),
+          ),
+          el("select", { style: { padding: "6px 8px", borderRadius: "6px", border: "1px solid #cbd5e1", fontSize: "13px" }, onChange: (e) => { updatePolicy = e.target.value; } },
+            el("option", { value: "notify" }, "提醒更新 (notify)"),
+            el("option", { value: "force" }, "强制更新 (force)"),
+          ),
+          fileInput,
+          el("button", {
+            type: "button",
+            onClick: async () => {
+              const file = fileInput.files && fileInput.files[0];
+              if (!file) { errorMsg = "请先选择 ZIP 包文件"; void render(); return; }
+              try {
+                errorMsg = "";
+                const bytes = await file.arrayBuffer();
+                const res = host && typeof host.request === "function"
+                  ? await host.request({ audience: AUDIENCE, path: `/api/plugins-management/v1/packages/upload?kind=${uploadKind}&update_policy=${updatePolicy}`, init: { method: "POST", headers: { "Content-Type": "application/zip" }, body: bytes } })
+                  : await window.fetch(`/api/plugins-management/v1/packages/upload?kind=${uploadKind}&update_policy=${updatePolicy}`, { method: "POST", headers: { "Content-Type": "application/zip" }, body: bytes });
+                if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d.error || `HTTP ${res.status}`); }
+                void render();
+              } catch (e) { errorMsg = e.message; void render(); }
+            },
+            style: { padding: "6px 14px", borderRadius: "8px", border: "0", background: "#2563eb", color: "#fff", fontSize: "13px", cursor: "pointer" },
+          }, "上传候选包"),
+        );
+        card.append(uploadBar);
+        const vData = await apiRequest(host, "/api/plugins-management/v1/packages/versions");
+        const vItems = vData.items || [];
+        if (vItems.length === 0) {
+          card.append(el("div", { style: { padding: "28px", textAlign: "center", color: "#64748b", fontSize: "13px" } }, "暂无企业上传的候选包版本。"));
+        } else {
+          card.append(el("table", { style: { width: "100%", borderCollapse: "collapse", fontSize: "13px" } },
+            el("thead", null, el("tr", { style: { background: "#f8fafc", borderBottom: "1px solid #e2e8f0", textAlign: "left" } },
+              el("th", { style: { padding: "10px 14px" } }, "包标识 / 版本"),
+              el("th", { style: { padding: "10px 14px" } }, "类型"),
+              el("th", { style: { padding: "10px 14px" } }, "状态"),
+              el("th", { style: { padding: "10px 14px" } }, "安全分析摘要"),
+              el("th", { style: { padding: "10px 14px", textAlign: "right" } }, "操作"),
+            )),
+            el("tbody", null, ...vItems.map((v) => el("tr", { style: { borderBottom: "1px solid #f1f5f9" } },
+              el("td", { style: { padding: "10px 14px" } }, el("strong", null, `${v.plugin_key} v${v.version}`), el("div", { style: { fontSize: "11px", color: "#64748b" } }, `SHA256: ${(v.package_sha256 || "").slice(0, 12)}… · 上传人: ${v.uploaded_by}`)),
+              el("td", { style: { padding: "10px 14px" } }, v.kind),
+              el("td", { style: { padding: "10px 14px" } }, statusPill(v.status, t)),
+              el("td", { style: { padding: "10px 14px", fontSize: "12px", color: "#475569" } },
+                v.ai_report ? `风险: ${v.ai_report.risk_level || "-"} · 静态阻断: ${v.static_report?.blocking_count || 0} · 模型: ${v.ai_report.model || "-"}` : "尚未分析"),
+              el("td", { style: { padding: "10px 14px", textAlign: "right", whiteSpace: "nowrap" } },
+                (v.status === "pending_analysis" || v.status === "analysis_failed") ? el("button", {
+                  type: "button",
+                  onClick: async () => { try { errorMsg = ""; await apiRequest(host, `/api/plugins-management/v1/packages/${encodeURIComponent(v.id)}/analyze`, { method: "POST" }); void render(); } catch (e) { errorMsg = e.message; void render(); } },
+                  style: { marginRight: "8px", border: "0", background: "transparent", color: "#2563eb", cursor: "pointer" },
+                }, "执行安全分析") : null,
+                v.status === "analyzed" ? el("button", {
+                  type: "button",
+                  onClick: async () => { try { errorMsg = ""; await apiRequest(host, `/api/plugins-management/v1/packages/${encodeURIComponent(v.id)}/review`, { method: "POST", body: JSON.stringify({ decision: "approved", review_note: "approved in console" }) }); void render(); } catch (e) { errorMsg = e.message; void render(); } },
+                  style: { marginRight: "8px", border: "0", background: "transparent", color: "#047857", fontWeight: "600", cursor: "pointer" },
+                }, "批准发布") : null,
+                v.status === "analyzed" ? el("button", {
+                  type: "button",
+                  onClick: async () => { const note = window.prompt(t.rejectReasonPrompt, ""); if (!note) return; try { errorMsg = ""; await apiRequest(host, `/api/plugins-management/v1/packages/${encodeURIComponent(v.id)}/review`, { method: "POST", body: JSON.stringify({ decision: "rejected", review_note: note }) }); void render(); } catch (e) { errorMsg = e.message; void render(); } },
+                  style: { marginRight: "8px", border: "0", background: "transparent", color: "#dc2626", cursor: "pointer" },
+                }, "驳回") : null,
+                v.status === "published" ? el("button", {
+                  type: "button",
+                  onClick: async () => { try { errorMsg = ""; await apiRequest(host, `/api/plugins-management/v1/packages/${encodeURIComponent(v.plugin_key)}/revoke`, { method: "POST", body: JSON.stringify({ reason: "emergency revoke from console" }) }); void render(); } catch (e) { errorMsg = e.message; void render(); } },
+                  style: { border: "0", background: "transparent", color: "#dc2626", cursor: "pointer" },
+                }, "紧急停用") : null,
+              ),
+            ))),
+          ));
+        }
+      } else if (activeTab === "webtools") {
+        // W01: Managed Enterprise Web Tools (web_search & web_fetch)
+        const wt = await apiRequest(host, "/api/plugins-management/v1/web-tools");
+        let draft = { ...wt, allowed_domains: wt.allowed_domains || [], blocked_domains: wt.blocked_domains || [] };
+        const inp = { padding: "6px 10px", borderRadius: "6px", border: "1px solid #cbd5e1", fontSize: "13px" };
+        card.append(el("div", { style: { padding: "16px", display: "flex", flexDirection: "column", gap: "12px" } },
+          el("strong", null, "企业受管联网工具配置（Web Search & Web Fetch）"),
+          el("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "10px" } },
+            el("label", { style: { display: "flex", flexDirection: "column", gap: "4px", fontSize: "12px" } }, "搜索引擎提供商",
+              el("input", { value: draft.provider || "tavily", style: inp, onInput: (e) => { draft.provider = e.target.value; } })),
+            el("label", { style: { display: "flex", flexDirection: "column", gap: "4px", fontSize: "12px" } }, "Secret 凭据引用 ID（禁填明文 Key）",
+              el("input", { value: draft.credential_secret_id || "", style: inp, onInput: (e) => { draft.credential_secret_id = e.target.value; } })),
+            el("label", { style: { display: "flex", flexDirection: "column", gap: "4px", fontSize: "12px" } }, "允许域名白名单（逗号分隔）",
+              el("input", { value: draft.allowed_domains.join(","), style: inp, onInput: (e) => { draft.allowed_domains = e.target.value.split(",").map((s) => s.trim()).filter(Boolean); } })),
+            el("label", { style: { display: "flex", flexDirection: "column", gap: "4px", fontSize: "12px" } }, "禁止域名黑名单（逗号分隔）",
+              el("input", { value: draft.blocked_domains.join(","), style: inp, onInput: (e) => { draft.blocked_domains = e.target.value.split(",").map((s) => s.trim()).filter(Boolean); } })),
+          ),
+          el("div", { style: { display: "flex", gap: "16px", fontSize: "13px" } },
+            el("label", { style: { display: "flex", alignItems: "center", gap: "6px" } }, el("input", { type: "checkbox", checked: Boolean(draft.search_enabled), onChange: (e) => { draft.search_enabled = e.target.checked; } }), "启用联网搜索 (web_search)"),
+            el("label", { style: { display: "flex", alignItems: "center", gap: "6px" } }, el("input", { type: "checkbox", checked: Boolean(draft.fetch_enabled), onChange: (e) => { draft.fetch_enabled = e.target.checked; } }), "启用网页正文抓取 (web_fetch)"),
+          ),
+          el("div", null, el("button", {
+            type: "button",
+            onClick: async () => { try { errorMsg = ""; await apiRequest(host, "/api/plugins-management/v1/web-tools", { method: "PUT", body: JSON.stringify(draft) }); void render(); } catch (e) { errorMsg = e.message; void render(); } },
+            style: { padding: "8px 16px", borderRadius: "8px", border: "0", background: "#2563eb", color: "#fff", fontSize: "13px", cursor: "pointer" },
+          }, "保存联网工具配置")),
+        ));
+      } else if (activeTab === "workflows") {
+        // F01/F02: Versioned Approval Workflow Definition
+        const wf = await apiRequest(host, "/api/plugins-management/v1/workflows/definitions?business_type=plugin_publish");
+        let rolesStr = (wf.approver_roles || []).join(",");
+        let forbidSelf = wf.forbid_self !== false;
+        card.append(el("div", { style: { padding: "16px", display: "flex", flexDirection: "column", gap: "12px" } },
+          el("strong", null, `当前生效工作流：${wf.business_type} · v${wf.version} (${wf.status})`),
+          el("div", { style: { fontSize: "13px", color: "#475569" } }, "节点流转：" + (wf.nodes || []).map((n) => n.label).join(" → ")),
+          el("label", { style: { display: "flex", flexDirection: "column", gap: "4px", fontSize: "12px", maxWidth: "420px" } }, "审批人角色（逗号分隔，必填）",
+            el("input", { value: rolesStr, style: { padding: "6px 10px", borderRadius: "6px", border: "1px solid #cbd5e1", fontSize: "13px" }, onInput: (e) => { rolesStr = e.target.value; } })),
+          el("label", { style: { display: "flex", alignItems: "center", gap: "6px", fontSize: "13px" } },
+            el("input", { type: "checkbox", checked: forbidSelf, onChange: (e) => { forbidSelf = e.target.checked; } }), "禁止上传者/申请人自批"),
+          el("div", null, el("button", {
+            type: "button",
+            onClick: async () => {
+              try {
+                errorMsg = "";
+                const draft = await apiRequest(host, "/api/plugins-management/v1/workflows/definitions", {
+                  method: "POST",
+                  body: JSON.stringify({ business_type: "plugin_publish", nodes: wf.nodes, approver_roles: rolesStr.split(",").map((s) => s.trim()).filter(Boolean), forbid_self: forbidSelf }),
+                });
+                await apiRequest(host, `/api/plugins-management/v1/workflows/definitions/${encodeURIComponent(draft.id)}/publish`, { method: "POST" });
+                void render();
+              } catch (e) { errorMsg = e.message; void render(); }
+            },
+            style: { padding: "8px 16px", borderRadius: "8px", border: "0", background: "#2563eb", color: "#fff", fontSize: "13px", cursor: "pointer" },
+          }, "保存并发布新版本")),
+        ));
+      } else if (activeTab === "pending") {
         const data = await apiRequest(host, `/api/plugins-management/v1/requests?status=pending&page=${page}&page_size=${pageSize}`);
         const items = data.items || [];
         if (items.length === 0) {

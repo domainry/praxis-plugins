@@ -753,6 +753,52 @@ func (s *Store) GetPackageVersion(tenantID, versionID string) (PluginVersion, er
 	return scanPluginVersionTx(tx, tenantID, versionID)
 }
 
+func (s *Store) ListPackageVersions(tenantID, pluginKey string) ([]PluginVersion, error) {
+	where := "tenant_id = ?"
+	args := []any{tenantID}
+	if pluginKey != "" {
+		where += " AND plugin_key = ?"
+		args = append(args, pluginKey)
+	}
+	rows, err := s.db.Query(`
+		SELECT id, tenant_id, plugin_key, version, kind, source_type, status, update_policy,
+		       package_path, package_sha256, manifest_json, static_report_json, ai_report_json,
+		       uploaded_by, reviewed_by, review_note, workflow_instance_id, created_at_ms, updated_at_ms, revision
+		FROM plugin_versions WHERE `+where+` ORDER BY created_at_ms DESC LIMIT 100
+	`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]PluginVersion, 0)
+	for rows.Next() {
+		var v PluginVersion
+		var manifestJSON, staticJSON, aiJSON string
+		if err := rows.Scan(
+			&v.ID, &v.TenantID, &v.PluginKey, &v.Version, &v.Kind, &v.SourceType, &v.Status, &v.UpdatePolicy,
+			&v.PackagePath, &v.PackageSHA256, &manifestJSON, &staticJSON, &aiJSON,
+			&v.UploadedBy, &v.ReviewedBy, &v.ReviewNote, &v.WorkflowInstID, &v.CreatedAt, &v.UpdatedAt, &v.Revision,
+		); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(manifestJSON), &v.Manifest)
+		if strings.TrimSpace(staticJSON) != "" {
+			var sr StaticScanReport
+			if json.Unmarshal([]byte(staticJSON), &sr) == nil {
+				v.StaticReport = &sr
+			}
+		}
+		if strings.TrimSpace(aiJSON) != "" {
+			var ar AISecurityReport
+			if json.Unmarshal([]byte(aiJSON), &ar) == nil {
+				v.AIReport = &ar
+			}
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
 func scanPluginVersionTx(tx *sql.Tx, tenantID, versionID string) (PluginVersion, error) {
 	var v PluginVersion
 	var manifestJSON, staticJSON, aiJSON string
