@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const src = resolve(root, "src/index.js");
 const outputDir = resolve(root, "../backend/internal/governance/assets");
-const version = "0.2.0";
+const version = "0.2.1";
 const entry = `praxis-plugins-module.v${version}.js`;
 const moduleBasePath = `/praxis/modules/praxis-plugins/${version}`;
 

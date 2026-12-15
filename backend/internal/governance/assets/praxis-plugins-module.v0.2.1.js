@@ -1,4 +1,4 @@
-// Praxis Plugins Enterprise Governance — Unified Console Source Module (v0.2.0)
+// Praxis Plugins Enterprise Governance — Unified Console Source Module (v0.2.1)
 // Single entry: Security & Governance -> Plugin Management (/plugins)
 // Uses host.request({ audience: "praxis-plugins", ... }) for trusted authenticated requests (A01).
 
@@ -264,9 +264,9 @@ export function mountPraxisPluginsModule(container, host) {
     const header = el("header", {
       style: { display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: "16px", flexWrap: "wrap" },
     },
-      el("div", null,
-        el("h1", { style: { margin: "0 0 4px", fontSize: "22px", fontWeight: "700", color: "#0f172a" } }, t.title),
-        el("p", { style: { margin: "0", fontSize: "13px", color: "#64748b" } }, t.desc),
+      el("div", { className: "praxis-title" },
+        el("h1", { style: { margin: "0", fontSize: "22px", fontWeight: "700", color: "#0f172a" } }, t.title),
+        el("praxis-tip", { label: t.title, text: t.desc }),
       ),
       el("div", { style: { display: "flex", gap: "8px" } },
         el("button", {
@@ -564,11 +564,7 @@ export function mountPraxisPluginsModule(container, host) {
           }, "保存并发布新版本")),
         ));
       } else if (activeTab === "pending") {
-        const [data, catSnap] = await Promise.all([
-          apiRequest(host, `/api/plugins-management/v1/requests?status=pending&page=${page}&page_size=${pageSize}`),
-          apiRequest(host, `/api/plugins-management/v1/catalog?page=1&page_size=100`).catch(() => ({ items: [] })),
-        ]);
-        const catalogSnapshot = catSnap.items || [];
+        const data = await apiRequest(host, `/api/plugins-management/v1/requests?status=pending&page=${page}&page_size=${pageSize}`);
         const items = data.items || [];
         if (items.length === 0) {
           card.append(el("div", { style: { padding: "32px", textAlign: "center", color: "#64748b", fontSize: "13px" } }, t.emptyRequests));
@@ -596,14 +592,13 @@ export function mountPraxisPluginsModule(container, host) {
                     const tools = raw.split(",").map((s) => s.trim()).filter(Boolean);
                     try {
                       errorMsg = "";
-                      const existingCat = catalogSnapshot.find((c) => c.plugin_key === req.plugin_key);
                       await apiRequest(host, `/api/plugins-management/v1/requests/${encodeURIComponent(req.id)}/review`, {
                         method: "POST",
                         body: JSON.stringify({
                           decision: "approved",
                           review_note: "approved via console",
                           allowed_tools: tools,
-                          expected_catalog_revision: existingCat ? Number(existingCat.revision || 0) : 0,
+                          expected_catalog_revision: req.target_revision ?? 0,
                         }),
                       });
                       void render();

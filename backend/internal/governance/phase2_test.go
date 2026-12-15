@@ -65,7 +65,7 @@ func TestPhase2SkillAndBundleLifecycleP02P03P04P05F01F02H02(t *testing.T) {
 
 	// Start a real test HTTP server emulating praxis-llm-gateway for P03
 	gwServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/chat/completions" {
+		if r.URL.Path != "/api/llm/routes/primary/v1/chat/completions" {
 			http.NotFound(w, r)
 			return
 		}
@@ -78,7 +78,8 @@ func TestPhase2SkillAndBundleLifecycleP02P03P04P05F01F02H02(t *testing.T) {
 		}`))
 	}))
 	defer gwServer.Close()
-	realAnalyzer := &GatewaySecurityAnalyzer{Endpoint: gwServer.URL, Model: "gpt-5-security-auditor", Token: "test-token"}
+	t.Setenv("PRAXIS_LLM_GATEWAY_ROUTE", "primary")
+	realAnalyzer := testRuntimeAnalyzer(t, gwServer.URL, "t1")
 
 	// Start a real test HTTP webhook server for F02 notifications
 	ntfServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

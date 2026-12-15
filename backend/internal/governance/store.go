@@ -23,9 +23,9 @@ const (
 	KindSkill        = "skill"
 	KindPluginBundle = "plugin_bundle"
 
-	SourceBuiltin         = "builtin"
+	SourceBuiltin          = "builtin"
 	SourceEnterpriseUpload = "enterprise_upload"
-	SourceRequestApproved = "request_approved"
+	SourceRequestApproved  = "request_approved"
 
 	StatusApproved      = "approved"
 	StatusPendingReview = "pending_review"
@@ -45,7 +45,7 @@ var (
 type CatalogEntry struct {
 	TenantID      string            `json:"tenant_id"`
 	PluginKey     string            `json:"plugin_key"`
-	Kind          string            `json:"kind"` // saas | mcp | skill | plugin_bundle
+	Kind          string            `json:"kind"`                  // saas | mcp | skill | plugin_bundle
 	SourceType    string            `json:"source_type,omitempty"` // builtin | enterprise_upload | request_approved
 	Name          string            `json:"name"`
 	Description   string            `json:"description,omitempty"`
@@ -648,7 +648,24 @@ func (s *Store) DeleteCatalogEntry(tenantID, actor, actorService, requestID, plu
 	}
 	defer func() { _ = tx.Rollback() }()
 	now := time.Now().UTC().UnixMilli()
-	if _, err := tx.Exec(`DELETE FROM plugin_catalog_entries WHERE tenant_id = ? AND plugin_key = ?`, tenantID, pluginKey); err != nil {
+	res, err := tx.Exec(`DELETE FROM plugin_catalog_entries WHERE tenant_id = ? AND plugin_key = ?`, tenantID, pluginKey)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrNotFound
+	}
+	// End this catalog entry's lifetime. A new entry under the same key must
+	// never inherit pending decisions, open workflows or old access grants.
+	if _, err = tx.Exec(`UPDATE plugin_access_requests SET status='cancelled', review_note='catalog deleted', reviewed_at_ms=?,revision=revision+1 WHERE tenant_id=? AND plugin_key=? AND status='pending'`, now, tenantID, pluginKey); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`DELETE FROM plugin_auth_rules WHERE tenant_id=? AND plugin_key=?`, tenantID, pluginKey); err != nil {
+		return err
+	}
+	if err = invalidatePackageVersions(tx, tenantID, pluginKey, now); err != nil {
 		return err
 	}
 	if err := appendAuditTx(tx, tenantID, requestID, actor, actorService, "catalog.deleted", pluginKey, "", "succeeded", "removed from enterprise catalog", now); err != nil {
@@ -689,16 +706,22 @@ func (s *Store) CreateRequest(tenantID, requestedBy, actorService, requestID str
 	if req.Kind == "" {
 		req.Kind = KindMCP
 	}
+	req.PluginKey = strings.TrimSpace(req.PluginKey)
+	req.TargetRevision = 0
+	err = tx.QueryRow(`SELECT revision FROM plugin_catalog_entries WHERE tenant_id=? AND plugin_key=?`, tenantID, req.PluginKey).Scan(&req.TargetRevision)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return PluginAccessRequest{}, err
+	}
 	req.Status = "pending"
 	req.CreatedAt = now
 	req.Revision = 1
 	if _, err := tx.Exec(`
 		INSERT INTO plugin_access_requests (
 			id, tenant_id, requested_by, actor_service, plugin_key, kind, name, endpoint_url,
-			justification, requested_capabilities_json, status, created_at_ms, revision
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, 1)
+			justification, requested_capabilities_json, status, created_at_ms, revision, target_revision
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, 1, ?)
 	`, req.ID, req.TenantID, req.RequestedBy, req.ActorService, req.PluginKey, req.Kind, req.Name,
-		req.EndpointURL, req.Justification, marshalJSON(req.RequestedCapabilities, "[]"), now); err != nil {
+		req.EndpointURL, req.Justification, marshalJSON(req.RequestedCapabilities, "[]"), now, req.TargetRevision); err != nil {
 		return PluginAccessRequest{}, err
 	}
 	// A03: NEVER write raw justification text into audit logs!
@@ -825,7 +848,7 @@ func (s *Store) ReviewRequest(
 	if err != nil {
 		return PluginAccessRequest{}, err
 	}
-	if req.Status != "pending" {
+	if req.Status != "pending" || (decision == "approved" && expectedCatalogRevision != req.TargetRevision) {
 		return PluginAccessRequest{}, ErrConflict
 	}
 	if req.RequestedBy == actor && actor != "" {
@@ -868,7 +891,6 @@ func (s *Store) ReviewRequest(
 				StatusApproved, RiskMedium, marshalJSON(cleanTools, "[]"), actor, now, now); err != nil {
 				return PluginAccessRequest{}, err
 			}
-			existingRev = 1
 		} else if catErr != nil {
 			return PluginAccessRequest{}, catErr
 		} else {
@@ -902,7 +924,7 @@ func (s *Store) ReviewRequest(
 		`, newID("pub"), tenantID, req.PluginKey, actor, now); err != nil {
 			return PluginAccessRequest{}, err
 		}
-		req.TargetRevision = existingRev
+
 	}
 
 	req.Status = decision

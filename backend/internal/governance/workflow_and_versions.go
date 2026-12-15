@@ -359,7 +359,9 @@ func (s *Store) UploadPackageVersion(ctx context.Context, tenantID, actor, actor
 	instID := newID("wfi")
 
 	var baseCatRev int64
-	_ = tx.QueryRow(`SELECT revision FROM plugin_catalog_entries WHERE tenant_id = ? AND plugin_key = ?`, tenantID, manifest.PluginKey).Scan(&baseCatRev)
+	if lookupErr := tx.QueryRow(`SELECT revision FROM plugin_catalog_entries WHERE tenant_id = ? AND plugin_key = ?`, tenantID, manifest.PluginKey).Scan(&baseCatRev); lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
+		return PluginVersion{}, lookupErr
+	}
 
 	ver := PluginVersion{
 		ID:                  verID,
@@ -419,6 +421,9 @@ func (s *Store) AnalyzePackageVersion(ctx context.Context, tenantID, actor, requ
 	ver, err := s.GetPackageVersion(tenantID, versionID)
 	if err != nil {
 		return PluginVersion{}, err
+	}
+	if ver.Status != VersionPendingAnalysis && ver.Status != VersionAnalysisFailed {
+		return PluginVersion{}, ErrConflict
 	}
 	if len(rawZip) == 0 && ver.PackagePath != "" {
 		rawZip, err = os.ReadFile(ver.PackagePath)
@@ -481,12 +486,17 @@ func (s *Store) AnalyzePackageVersion(ctx context.Context, tenantID, actor, requ
 	}
 	defer func() { _ = tx.Rollback() }()
 	now := time.Now().UTC().UnixMilli()
-	if _, err := tx.Exec(`
-		UPDATE plugin_versions
-		SET status = ?, static_report_json = ?, ai_report_json = ?, updated_at_ms = ?, revision = revision + 1
-		WHERE id = ? AND tenant_id = ?
-	`, nextStatus, marshalJSON(staticReport, "{}"), marshalJSON(aiReport, "{}"), now, versionID, tenantID); err != nil {
+	res, err := tx.Exec(`UPDATE plugin_versions
+        SET status=?,static_report_json=?,ai_report_json=?,updated_at_ms=?,revision=revision+1
+        WHERE id=? AND tenant_id=? AND revision=? AND status=?`,
+		nextStatus, marshalJSON(staticReport, "{}"), marshalJSON(aiReport, "{}"), now, versionID, tenantID, ver.Revision, ver.Status)
+	if err != nil {
 		return PluginVersion{}, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return PluginVersion{}, err
+	} else if n != 1 {
+		return PluginVersion{}, ErrConflict
 	}
 	if ver.WorkflowInstID != "" {
 		_, _ = tx.Exec(`UPDATE workflow_instances SET current_node = ?, status = ?, updated_at_ms = ? WHERE id = ? AND tenant_id = ?`,
@@ -605,21 +615,7 @@ func (s *Store) ReviewPackageVersion(tenantID, actor, actorService, requestID, v
 	now := time.Now().UTC().UnixMilli()
 
 	if decision == "rejected" {
-		// P04: Enforce BOTH emergency-revoke block AND catalog revision concurrency (reject stale approvals / silent downgrades!)
-	var existingCatalogStatus string
-	var existingCatalogRev int64
-	if catStatusErr := tx.QueryRow(`SELECT status, revision FROM plugin_catalog_entries WHERE tenant_id = ? AND plugin_key = ?`, tenantID, ver.PluginKey).Scan(&existingCatalogStatus, &existingCatalogRev); catStatusErr == nil {
-		if existingCatalogStatus == StatusBlocked || existingCatalogStatus == "revoked" || existingCatalogStatus == "disabled" {
-			return PluginVersion{}, fmt.Errorf("%w: plugin %q is %s and cannot be published until explicitly unblocked", ErrConflict, ver.PluginKey, existingCatalogStatus)
-		}
-		if existingCatalogRev != ver.BaseCatalogRevision {
-			return PluginVersion{}, fmt.Errorf("%w: catalog revision changed from %d to %d since version %s was submitted (stale approval / downgrade rejected)", ErrConflict, ver.BaseCatalogRevision, existingCatalogRev, ver.Version)
-		}
-	} else if errors.Is(catStatusErr, sql.ErrNoRows) && ver.BaseCatalogRevision > 0 {
-		return PluginVersion{}, fmt.Errorf("%w: catalog entry for %q was deleted since version was submitted", ErrConflict, ver.PluginKey)
-	}
-
-	res, err := tx.Exec(`
+		res, err := tx.Exec(`
 			UPDATE plugin_versions SET status = ?, reviewed_by = ?, review_note = ?, updated_at_ms = ?, revision = revision + 1
 			WHERE id = ? AND tenant_id = ? AND status = ?
 		`, VersionRejected, actor, reviewNote, now, versionID, tenantID, VersionAnalyzed)
@@ -675,7 +671,9 @@ func (s *Store) ReviewPackageVersion(tenantID, actor, actorService, requestID, v
 		if existingCatalogRev != ver.BaseCatalogRevision {
 			return PluginVersion{}, fmt.Errorf("%w: catalog revision changed from %d to %d since version %s was submitted (stale approval / downgrade rejected)", ErrConflict, ver.BaseCatalogRevision, existingCatalogRev, ver.Version)
 		}
-	} else if errors.Is(catStatusErr, sql.ErrNoRows) && ver.BaseCatalogRevision > 0 {
+	} else if !errors.Is(catStatusErr, sql.ErrNoRows) {
+		return PluginVersion{}, catStatusErr
+	} else if ver.BaseCatalogRevision > 0 {
 		return PluginVersion{}, fmt.Errorf("%w: catalog entry for %q was deleted since version was submitted", ErrConflict, ver.PluginKey)
 	}
 
@@ -803,6 +801,16 @@ func (s *Store) DownloadEmployeePackage(tenantID, pluginKey string, subject Subj
 	return data, meta, nil
 }
 
+func invalidatePackageVersions(tx *sql.Tx, tenantID, pluginKey string, now int64) error {
+	if _, err := tx.Exec(`UPDATE workflow_instances SET status='cancelled',updated_at_ms=? WHERE tenant_id=? AND id IN
+     (SELECT workflow_instance_id FROM plugin_versions WHERE tenant_id=? AND plugin_key=? AND status IN (?,?,?))`,
+		now, tenantID, tenantID, pluginKey, VersionPendingAnalysis, VersionAnalyzed, VersionAnalysisFailed); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`UPDATE plugin_versions SET status=?,updated_at_ms=?,revision=revision+1 WHERE tenant_id=? AND plugin_key=? AND status IN (?,?,?,?,?)`, VersionRevoked, now, tenantID, pluginKey, VersionPublished, VersionPendingAnalysis, VersionAnalyzed, VersionAnalysisFailed, VersionApproved)
+	return err
+}
+
 func (s *Store) RevokePluginPackage(tenantID, actor, actorService, requestID, pluginKey, reason string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -815,8 +823,9 @@ func (s *Store) RevokePluginPackage(tenantID, actor, actorService, requestID, pl
 	if err != nil {
 		return err
 	}
-	_, _ = tx.Exec(`UPDATE plugin_versions SET status = ?, updated_at_ms = ?, revision = revision + 1 WHERE tenant_id = ? AND plugin_key = ? AND status IN (?, ?, ?)`,
-		VersionRevoked, now, tenantID, pluginKey, VersionPublished, VersionPendingAnalysis, VersionAnalyzed)
+	if err := invalidatePackageVersions(tx, tenantID, pluginKey, now); err != nil {
+		return err
+	}
 	_ = appendAuditTx(tx, tenantID, requestID, actor, actorService, "package.revoked", pluginKey, "", "succeeded", reason, now)
 	return tx.Commit()
 }

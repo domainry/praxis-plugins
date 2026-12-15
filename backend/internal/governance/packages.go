@@ -83,23 +83,23 @@ type AISecurityReport struct {
 }
 
 type PluginVersion struct {
-	ID             string            `json:"id"`
-	TenantID       string            `json:"tenant_id"`
-	PluginKey      string            `json:"plugin_key"`
-	Version        string            `json:"version"`
-	Kind           string            `json:"kind"`
-	SourceType     string            `json:"source_type"`
-	Status         string            `json:"status"`
-	UpdatePolicy   string            `json:"update_policy"` // notify | force
-	PackagePath    string            `json:"package_path,omitempty"`
-	PackageSHA256  string            `json:"package_sha256"`
-	Manifest       PackageManifest   `json:"manifest"`
-	StaticReport   *StaticScanReport `json:"static_report,omitempty"`
-	AIReport       *AISecurityReport `json:"ai_report,omitempty"`
-	UploadedBy     string            `json:"uploaded_by"`
-	ReviewedBy     string            `json:"reviewed_by,omitempty"`
-	ReviewNote     string            `json:"review_note,omitempty"`
-	WorkflowInstID string            `json:"workflow_instance_id,omitempty"`
+	ID                  string            `json:"id"`
+	TenantID            string            `json:"tenant_id"`
+	PluginKey           string            `json:"plugin_key"`
+	Version             string            `json:"version"`
+	Kind                string            `json:"kind"`
+	SourceType          string            `json:"source_type"`
+	Status              string            `json:"status"`
+	UpdatePolicy        string            `json:"update_policy"` // notify | force
+	PackagePath         string            `json:"package_path,omitempty"`
+	PackageSHA256       string            `json:"package_sha256"`
+	Manifest            PackageManifest   `json:"manifest"`
+	StaticReport        *StaticScanReport `json:"static_report,omitempty"`
+	AIReport            *AISecurityReport `json:"ai_report,omitempty"`
+	UploadedBy          string            `json:"uploaded_by"`
+	ReviewedBy          string            `json:"reviewed_by,omitempty"`
+	ReviewNote          string            `json:"review_note,omitempty"`
+	WorkflowInstID      string            `json:"workflow_instance_id,omitempty"`
 	CreatedAt           int64             `json:"created_at"`
 	UpdatedAt           int64             `json:"updated_at"`
 	Revision            int64             `json:"revision"`
@@ -116,24 +116,23 @@ var ErrSecurityAnalyzerUnavailable = errors.New("managed LLM security analyzer i
 // GatewaySecurityAnalyzer invokes the managed praxis-llm-gateway to perform real AI security analysis (P03).
 // It NEVER fabricates a completed report when the gateway is unconfigured, unreachable, or returns an error.
 type GatewaySecurityAnalyzer struct {
-	Endpoint   string
-	Model      string
-	Token      string
-	HTTPClient *http.Client
+	Endpoint     string
+	RuntimeDir   string
+	PublicOrigin string
+	HTTPClient   *http.Client
 }
 
 func NewGatewaySecurityAnalyzerFromEnv() *GatewaySecurityAnalyzer {
 	endpoint := strings.TrimRight(strings.TrimSpace(os.Getenv("PRAXIS_LLM_GATEWAY_URL")), "/")
-	model := strings.TrimSpace(os.Getenv("PRAXIS_SECURITY_ANALYZER_MODEL"))
-	if model == "" {
-		model = strings.TrimSpace(os.Getenv("PRAXIS_LLM_GATEWAY_MODEL"))
+	dir := strings.TrimSpace(os.Getenv("PRAXIS_ANALYZER_RUNTIME_DIR"))
+	if dir == "" {
+		dir = "/run/secrets/praxis-plugins/analyzer"
 	}
-	token := strings.TrimSpace(os.Getenv("PRAXIS_LLM_GATEWAY_TOKEN"))
 	return &GatewaySecurityAnalyzer{
-		Endpoint:   endpoint,
-		Model:      model,
-		Token:      token,
-		HTTPClient: &http.Client{Timeout: 30 * time.Second},
+		Endpoint:     endpoint,
+		RuntimeDir:   dir,
+		PublicOrigin: strings.TrimSpace(os.Getenv("PRAXIS_LLM_GATEWAY_PUBLIC_ORIGIN")),
+		HTTPClient:   &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
 }
 
@@ -154,13 +153,14 @@ func (a *GatewaySecurityAnalyzer) Analyze(ctx context.Context, tenantID string, 
 		baseReport.DurationMs = time.Since(started).Milliseconds()
 		return baseReport, fmt.Errorf("%w: %s", ErrSecurityAnalyzerUnavailable, baseReport.Error)
 	}
-	model := strings.TrimSpace(a.Model)
-	if model == "" {
-		baseReport.Error = "managed LLM security analyzer model (PRAXIS_SECURITY_ANALYZER_MODEL) is not configured"
+	rt, err := a.runtime(tenantID)
+	if err != nil {
+		baseReport.Error = err.Error()
 		baseReport.DurationMs = time.Since(started).Milliseconds()
-		return baseReport, fmt.Errorf("%w: %s", ErrSecurityAnalyzerUnavailable, baseReport.Error)
+		return baseReport, fmt.Errorf("%w: %v", ErrSecurityAnalyzerUnavailable, err)
 	}
-
+	// The gateway binds its route key to the upstream model after authorization.
+	model := rt.Route
 	promptObj := map[string]any{
 		"tenant_id":        tenantID,
 		"plugin_key":       manifest.PluginKey,
@@ -193,29 +193,12 @@ func (a *GatewaySecurityAnalyzer) Analyze(ctx context.Context, tenantID string, 
 		baseReport.Error = err.Error()
 		return baseReport, err
 	}
-	reqPath := "/v1/chat/completions"
-	if routeKey := strings.TrimSpace(os.Getenv("PRAXIS_LLM_GATEWAY_ROUTE")); routeKey != "" {
-		reqPath = "/api/llm/routes/" + routeKey + "/v1/chat/completions"
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(a.Endpoint, "/")+reqPath, bytes.NewReader(encoded))
+	httpReq, err := a.request(ctx, rt, encoded)
 	if err != nil {
 		baseReport.Error = err.Error()
-		return baseReport, err
+		baseReport.DurationMs = time.Since(started).Milliseconds()
+		return baseReport, fmt.Errorf("%w: %v", ErrSecurityAnalyzerUnavailable, err)
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Accept", "application/json")
-	httpReq.Header.Set("X-Praxis-Tenant-ID", tenantID)
-	httpReq.Header.Set("X-Praxis-Request-ID", fmt.Sprintf("p03-%s-%d", manifest.PluginKey, started.UnixNano()))
-	if wsID := strings.TrimSpace(os.Getenv("PRAXIS_LLM_GATEWAY_WORKSPACE_ID")); wsID != "" {
-		httpReq.Header.Set("X-Praxis-Workspace-ID", wsID)
-	}
-	if a.Token != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+a.Token)
-	}
-	if dpop := strings.TrimSpace(os.Getenv("PRAXIS_LLM_GATEWAY_DPOP")); dpop != "" {
-		httpReq.Header.Set("DPoP", dpop)
-	}
-
 	client := a.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
@@ -235,7 +218,7 @@ func (a *GatewaySecurityAnalyzer) Analyze(ctx context.Context, tenantID string, 
 		return baseReport, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		baseReport.Error = fmt.Sprintf("managed LLM gateway returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+		baseReport.Error = fmt.Sprintf("managed LLM gateway returned HTTP %d", resp.StatusCode)
 		baseReport.DurationMs = time.Since(started).Milliseconds()
 		return baseReport, fmt.Errorf("%w: HTTP %d", ErrSecurityAnalyzerUnavailable, resp.StatusCode)
 	}

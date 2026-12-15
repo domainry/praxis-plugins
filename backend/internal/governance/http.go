@@ -657,10 +657,10 @@ func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
 		writeJSON(w, http.StatusOK, res)
 	}))
 
-	// Serve Source Owner Console Module assets (/praxis/modules/praxis-plugins/0.2.0/*)
+	// Serve Source Owner Console Module assets (/praxis/modules/praxis-plugins/0.2.1/*)
 	if sub, err := fs.Sub(embeddedAssets, "assets"); err == nil {
 		fileServer := http.FileServer(http.FS(sub))
-		mux.Handle("GET /praxis/modules/praxis-plugins/0.2.0/", http.StripPrefix("/praxis/modules/praxis-plugins/0.2.0/", fileServer))
+		mux.Handle("GET /praxis/modules/praxis-plugins/0.2.1/", http.StripPrefix("/praxis/modules/praxis-plugins/0.2.1/", fileServer))
 	}
 
 	return mux

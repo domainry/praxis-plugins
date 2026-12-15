@@ -2,11 +2,11 @@
   "schema": "praxis-console-source-module-v1",
   "module_key": "praxis-plugins",
   "owner_service": "praxis-plugins",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "shell_contract_version": "praxis-console-shell-v1",
-  "frontend_entry": "/praxis/modules/praxis-plugins/0.2.0/praxis-plugins-module.v0.2.0.js",
-  "content_digest_sha256": "65093750e5570d1b8aec4a39ceb6a72c4c423d1024cd93cbcf37041916cc5ecd",
-  "integrity": "sha256-ZQk3UOVXDRuK7Eo5zranLExCPRAkzZPLzzcEGRbMXs0=",
+  "frontend_entry": "/praxis/modules/praxis-plugins/0.2.1/praxis-plugins-module.v0.2.1.js",
+  "content_digest_sha256": "8afc625a26df9f5c91558abee5a3fb06a86130f8258f4dc49592c42c19ae430c",
+  "integrity": "sha256-ivxiWibfn1yRVYq+5aP7BqhhMPglj03ElZLELBmuQww=",
   "routes": [
     {
       "path": "/plugins",
