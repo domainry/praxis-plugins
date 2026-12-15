@@ -287,7 +287,10 @@ func (s *Store) initSchema() error {
 			return fmt.Errorf("init schema: %w", err)
 		}
 	}
-	return s.initPhase2Schema()
+	if err := s.initPhase2Schema(); err != nil {
+		return err
+	}
+	return s.initPhase3Schema()
 }
 
 func newID(prefix string) string {

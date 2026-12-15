@@ -458,6 +458,64 @@ func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
 		cw.Flush()
 	}))
 
+	// W01: Managed Enterprise Web Tools (web_search & web_fetch)
+	mux.HandleFunc("GET /api/plugins-management/v1/web-tools", requireAuth(CapCatalogRead, CapPolicyManage)(func(w http.ResponseWriter, _ *http.Request, caller CallerIdentity) {
+		cfg, err := store.GetWebToolsConfig(caller.TenantID)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, cfg)
+	}))
+	mux.HandleFunc("PUT /api/plugins-management/v1/web-tools", requireAuth(CapPolicyManage)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		var cfg WebToolsConfig
+		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+			return
+		}
+		saved, err := store.UpsertWebToolsConfig(caller.TenantID, caller.UserID, requestIDFromRequest(r), cfg)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, saved)
+	}))
+	mux.HandleFunc("POST /v1/web-tools/evaluate", requireAuth(CapCatalogRead)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		var body struct {
+			ToolName  string `json:"tool_name"`
+			TargetURL string `json:"target_url,omitempty"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+			return
+		}
+		dec := store.EvaluateWebToolCall(caller.TenantID, requestIDFromRequest(r), caller.SubjectContext(), body.ToolName, body.TargetURL)
+		writeJSON(w, http.StatusOK, dec)
+	}))
+
+	// I02: Bidirectional authorization lookup by resource
+	mux.HandleFunc("GET /api/plugins-management/v1/authorization/by-resource/{plugin_key}", requireAuth(CapPolicyManage, CapRequestReview)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		res, err := store.GetResourceAuthorization(caller.TenantID, r.PathValue("plugin_key"))
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+
+	// I05: Idempotent tenant initialization & readiness
+	mux.HandleFunc("POST /api/plugins-management/v1/tenant/initialize", requireAuth(CapPolicyManage)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		res, err := store.InitializeTenant(caller.TenantID, caller.UserID, requestIDFromRequest(r))
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+	mux.HandleFunc("GET /api/plugins-management/v1/tenant/readiness", requireAuth(CapCatalogRead, CapPolicyManage)(func(w http.ResponseWriter, _ *http.Request, caller CallerIdentity) {
+		writeJSON(w, http.StatusOK, store.CheckTenantReadiness(caller.TenantID))
+	}))
+
 	// P05: Employee Package Distribution & Verified Download
 	mux.HandleFunc("GET /v1/distribution/packages", requireAuth(CapCatalogRead)(func(w http.ResponseWriter, _ *http.Request, caller CallerIdentity) {
 		items := store.ListEmployeePackages(caller.TenantID, caller.SubjectContext())
