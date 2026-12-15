@@ -291,12 +291,17 @@ func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
 			return
 		}
-		subject := SubjectContext{
-			TenantID:       caller.TenantID,
-			UserID:         strings.TrimSpace(body.UserID),
-			OrgIDs:         body.OrgIDs,
-			AncestorOrgIDs: body.AncestorOrgIDs,
-			Roles:          body.Roles,
+		targetUserID := strings.TrimSpace(body.UserID)
+		subject, identityResolved := ResolveEmployeeSubjectFromIdentity(r.Context(), caller.TenantID, targetUserID, r.Header.Get("Authorization"))
+		if !identityResolved {
+			// Only fall back to request body when identity lookup is unconfigured/unavailable
+			subject = SubjectContext{
+				TenantID:       caller.TenantID,
+				UserID:         targetUserID,
+				OrgIDs:         body.OrgIDs,
+				AncestorOrgIDs: body.AncestorOrgIDs,
+				Roles:          body.Roles,
+			}
 		}
 		action := strings.TrimSpace(body.Action)
 		if action == "" {
@@ -312,7 +317,16 @@ func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
 		for _, entry := range all {
 			decisions = append(decisions, store.EvaluateSubjectAccess(caller.TenantID, entry.PluginKey, action, body.ToolName, subject))
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"subject": subject, "action": action, "items": decisions, "total": len(decisions)})
+		modelAuthz, modelStatus := FetchGatewayRoutesForPreview(r.Context(), r.Header.Get("Authorization"))
+		writeJSON(w, http.StatusOK, map[string]any{
+			"subject":              subject,
+			"identity_resolved":    identityResolved,
+			"action":               action,
+			"items":                decisions,
+			"total":                len(decisions),
+			"model_authorizations": modelAuthz,
+			"model_gateway_status": modelStatus,
+		})
 	}))
 
 	mux.HandleFunc("GET /api/plugins-management/v1/audit", requireAuth(CapAuditRead, CapPolicyManage)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
@@ -545,6 +559,25 @@ func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("GET /api/plugins-management/v1/audit/trace/{request_id}", requireAuth(CapCatalogRead, CapPolicyManage)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		reqID := strings.TrimSpace(r.PathValue("request_id"))
+		if reqID == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "request_id is required"})
+			return
+		}
+		localEvents, _, err := store.ListAuditPaged(caller.TenantID, AuditFilter{RequestID: reqID}, 1, 100)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		correlated := CorrelateCrossServiceAudit(r.Context(), reqID, r.Header.Get("Authorization"))
+		writeJSON(w, http.StatusOK, map[string]any{
+			"request_id":      reqID,
+			"plugin_events":   localEvents,
+			"cross_service":   correlated,
+		})
 	}))
 
 	// I02: Bidirectional authorization lookup by resource
