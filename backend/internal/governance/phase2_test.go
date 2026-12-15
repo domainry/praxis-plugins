@@ -207,6 +207,39 @@ func TestPhase2SkillAndBundleLifecycleP02P03P04P05F01F02H02(t *testing.T) {
 			t.Fatalf("%s expected v1.0.0 still active after v2 rejection, got %+v err=%v", tc.kind, metaAfterRej, err)
 		}
 
+		// 6b. P04 EXACT REPRO: Upload & analyze BOTH v2b (2.1.0) and v3b (3.1.0) against same catalog revision,
+		// approve v3b first -> approving stale v2b MUST fail with ErrConflict and download MUST stay 3.1.0!
+		v2bFiles := make(map[string]string, len(tc.v2Files))
+		v3bFiles := make(map[string]string, len(tc.v2Files))
+		for k, v := range tc.v2Files {
+			v2bFiles[k] = strings.ReplaceAll(v, "2.0.0", "2.1.0")
+			v3bFiles[k] = strings.ReplaceAll(v, "2.0.0", "3.1.0")
+		}
+		v2b, err := store.UploadPackageVersion(context.Background(), "t1", "uploader-1", "", "trace-v2b", tc.kind, buildTestZip(t, v2bFiles), "notify")
+		if err != nil {
+			t.Fatal(err)
+		}
+		v3b, err := store.UploadPackageVersion(context.Background(), "t1", "uploader-1", "", "trace-v3b", tc.kind, buildTestZip(t, v3bFiles), "notify")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.AnalyzePackageVersion(context.Background(), "t1", "scanner-1", "trace-v2b-an", v2b.ID, nil, realAnalyzer); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.AnalyzePackageVersion(context.Background(), "t1", "scanner-1", "trace-v3b-an", v3b.ID, nil, realAnalyzer); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.ReviewPackageVersion("t1", "admin-1", "", "trace-v3b-pub", v3b.ID, "approved", "ship 3.1.0", []string{"praxis_tenant_administrator"}); err != nil {
+			t.Fatalf("%s expected v3b publish to succeed, got %v", tc.kind, err)
+		}
+		if _, err := store.ReviewPackageVersion("t1", "admin-1", "", "trace-v2b-stale", v2b.ID, "approved", "stale 2.1.0", []string{"praxis_tenant_administrator"}); err == nil {
+			t.Fatalf("%s P04 VIOLATION: stale v2b approval silently downgraded 3.1.0 to 2.1.0!", tc.kind)
+		}
+		_, metaStay, err := store.DownloadEmployeePackage("t1", tc.pluginKey, emp)
+		if err != nil || metaStay.Version != "3.1.0" {
+			t.Fatalf("%s P04 expected active version to stay 3.1.0, got %+v err=%v", tc.kind, metaStay, err)
+		}
+
 		// 7. F02: Workflow instance pinned to definition v1 & idempotent notification retry
 		inst, err := store.GetWorkflowInstance("t1", v1.WorkflowInstID)
 		if err != nil || inst.DefinitionVersion != 1 || inst.Status != "approved" {

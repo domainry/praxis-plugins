@@ -323,6 +323,29 @@ func TestP01ApprovalConcurrencyAndScopedGrantAndP07Persistence(t *testing.T) {
 		t.Fatalf("approval mutated existing catalog entry: %+v", cat)
 	}
 
+	// P01 EXACT REPRO: Delete a non-builtin catalog entry after request was opened -> approving with old revision MUST conflict (NOT resurrect)!
+	delCat, err := store.UpsertCatalogEntry("t1", "admin-1", "", "r-del-1", CatalogEntry{
+		PluginKey: "custom_temp_tool", Kind: KindMCP, Name: "Temp Tool", Status: StatusApproved,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delReq, err := store.CreateRequest("t1", "emp-2", "", "r-del-2", PluginAccessRequest{
+		PluginKey: "custom_temp_tool", Kind: KindMCP, Name: "Temp Tool", Justification: "need temp tool",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteCatalogEntry("t1", "admin-1", "", "r-del-3", "custom_temp_tool"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReviewRequest("t1", "admin-1", "", "r-del-4", delReq.ID, "approved", "ok", []string{"read_only"}, delCat.Revision); err != ErrConflict {
+		t.Fatalf("P01 VIOLATION: approving request after catalog deletion resurrected entry! err=%v", err)
+	}
+	if gone, _ := store.GetCatalogEntry("t1", "custom_temp_tool"); gone != nil {
+		t.Fatalf("P01 VIOLATION: deleted catalog entry was recreated: %+v", gone)
+	}
+
 	// emp-1 has access; emp-2 does NOT (approval did NOT expand to all employees!)
 	if d := store.EvaluateSubjectAccess("t1", "github", ActionUse, "list_issues", SubjectContext{TenantID: "t1", UserID: "emp-1"}); !d.Allowed {
 		t.Fatalf("expected emp-1 allowed, got %+v", d)

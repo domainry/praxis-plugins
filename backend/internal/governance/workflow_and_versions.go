@@ -114,6 +114,7 @@ func (s *Store) initPhase2Schema() error {
 			created_at_ms INTEGER NOT NULL,
 			updated_at_ms INTEGER NOT NULL,
 			revision INTEGER NOT NULL DEFAULT 1,
+			base_catalog_revision INTEGER NOT NULL DEFAULT 0,
 			UNIQUE(tenant_id, plugin_key, version)
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_plugin_versions_lookup ON plugin_versions(tenant_id, plugin_key, status)`,
@@ -168,6 +169,7 @@ func (s *Store) initPhase2Schema() error {
 			return fmt.Errorf("init phase2 schema: %w", err)
 		}
 	}
+	_, _ = s.db.Exec(`ALTER TABLE plugin_versions ADD COLUMN base_catalog_revision INTEGER NOT NULL DEFAULT 0`)
 	return nil
 }
 
@@ -356,33 +358,37 @@ func (s *Store) UploadPackageVersion(ctx context.Context, tenantID, actor, actor
 	verID := newID("ver")
 	instID := newID("wfi")
 
+	var baseCatRev int64
+	_ = tx.QueryRow(`SELECT revision FROM plugin_catalog_entries WHERE tenant_id = ? AND plugin_key = ?`, tenantID, manifest.PluginKey).Scan(&baseCatRev)
+
 	ver := PluginVersion{
-		ID:             verID,
-		TenantID:       tenantID,
-		PluginKey:      manifest.PluginKey,
-		Version:        manifest.Version,
-		Kind:           expectedKind,
-		SourceType:     SourceEnterpriseUpload,
-		Status:         VersionPendingAnalysis,
-		UpdatePolicy:   updatePolicy,
-		PackagePath:    pkgPath,
-		PackageSHA256:  pkgSHA,
-		Manifest:       manifest,
-		UploadedBy:     actor,
-		WorkflowInstID: instID,
-		CreatedAt:      now,
-		UpdatedAt:      now,
-		Revision:       1,
+		ID:                  verID,
+		TenantID:            tenantID,
+		PluginKey:           manifest.PluginKey,
+		Version:             manifest.Version,
+		Kind:                expectedKind,
+		SourceType:          SourceEnterpriseUpload,
+		Status:              VersionPendingAnalysis,
+		UpdatePolicy:        updatePolicy,
+		PackagePath:         pkgPath,
+		PackageSHA256:       pkgSHA,
+		Manifest:            manifest,
+		UploadedBy:          actor,
+		WorkflowInstID:      instID,
+		CreatedAt:           now,
+		UpdatedAt:           now,
+		Revision:            1,
+		BaseCatalogRevision: baseCatRev,
 	}
 
 	if _, err := tx.Exec(`
 		INSERT INTO plugin_versions (
 			id, tenant_id, plugin_key, version, kind, source_type, status, update_policy,
 			package_path, package_sha256, manifest_json, uploaded_by, workflow_instance_id,
-			created_at_ms, updated_at_ms, revision
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+			created_at_ms, updated_at_ms, revision, base_catalog_revision
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
 	`, ver.ID, tenantID, ver.PluginKey, ver.Version, ver.Kind, ver.SourceType, ver.Status, ver.UpdatePolicy,
-		ver.PackagePath, ver.PackageSHA256, marshalJSON(ver.Manifest, "{}"), ver.UploadedBy, ver.WorkflowInstID, now, now); err != nil {
+		ver.PackagePath, ver.PackageSHA256, marshalJSON(ver.Manifest, "{}"), ver.UploadedBy, ver.WorkflowInstID, now, now, baseCatRev); err != nil {
 		return PluginVersion{}, fmt.Errorf("version already exists or insert failed: %w", err)
 	}
 
@@ -599,12 +605,18 @@ func (s *Store) ReviewPackageVersion(tenantID, actor, actorService, requestID, v
 	now := time.Now().UTC().UnixMilli()
 
 	if decision == "rejected" {
-		// P04: Emergency-revoked/blocked plugins MUST NOT be silently re-enabled by approving an older pending version!
+		// P04: Enforce BOTH emergency-revoke block AND catalog revision concurrency (reject stale approvals / silent downgrades!)
 	var existingCatalogStatus string
-	if catStatusErr := tx.QueryRow(`SELECT status FROM plugin_catalog_entries WHERE tenant_id = ? AND plugin_key = ?`, tenantID, ver.PluginKey).Scan(&existingCatalogStatus); catStatusErr == nil {
+	var existingCatalogRev int64
+	if catStatusErr := tx.QueryRow(`SELECT status, revision FROM plugin_catalog_entries WHERE tenant_id = ? AND plugin_key = ?`, tenantID, ver.PluginKey).Scan(&existingCatalogStatus, &existingCatalogRev); catStatusErr == nil {
 		if existingCatalogStatus == StatusBlocked || existingCatalogStatus == "revoked" || existingCatalogStatus == "disabled" {
 			return PluginVersion{}, fmt.Errorf("%w: plugin %q is %s and cannot be published until explicitly unblocked", ErrConflict, ver.PluginKey, existingCatalogStatus)
 		}
+		if existingCatalogRev != ver.BaseCatalogRevision {
+			return PluginVersion{}, fmt.Errorf("%w: catalog revision changed from %d to %d since version %s was submitted (stale approval / downgrade rejected)", ErrConflict, ver.BaseCatalogRevision, existingCatalogRev, ver.Version)
+		}
+	} else if errors.Is(catStatusErr, sql.ErrNoRows) && ver.BaseCatalogRevision > 0 {
+		return PluginVersion{}, fmt.Errorf("%w: catalog entry for %q was deleted since version was submitted", ErrConflict, ver.PluginKey)
 	}
 
 	res, err := tx.Exec(`
@@ -653,12 +665,18 @@ func (s *Store) ReviewPackageVersion(tenantID, actor, actorService, requestID, v
 		}
 	}
 
-	// P04: Emergency-revoked/blocked plugins MUST NOT be silently re-enabled by approving an older pending version!
+	// P04: Enforce BOTH emergency-revoke block AND catalog revision concurrency (reject stale approvals / silent downgrades!)
 	var existingCatalogStatus string
-	if catStatusErr := tx.QueryRow(`SELECT status FROM plugin_catalog_entries WHERE tenant_id = ? AND plugin_key = ?`, tenantID, ver.PluginKey).Scan(&existingCatalogStatus); catStatusErr == nil {
+	var existingCatalogRev int64
+	if catStatusErr := tx.QueryRow(`SELECT status, revision FROM plugin_catalog_entries WHERE tenant_id = ? AND plugin_key = ?`, tenantID, ver.PluginKey).Scan(&existingCatalogStatus, &existingCatalogRev); catStatusErr == nil {
 		if existingCatalogStatus == StatusBlocked || existingCatalogStatus == "revoked" || existingCatalogStatus == "disabled" {
 			return PluginVersion{}, fmt.Errorf("%w: plugin %q is %s and cannot be published until explicitly unblocked", ErrConflict, ver.PluginKey, existingCatalogStatus)
 		}
+		if existingCatalogRev != ver.BaseCatalogRevision {
+			return PluginVersion{}, fmt.Errorf("%w: catalog revision changed from %d to %d since version %s was submitted (stale approval / downgrade rejected)", ErrConflict, ver.BaseCatalogRevision, existingCatalogRev, ver.Version)
+		}
+	} else if errors.Is(catStatusErr, sql.ErrNoRows) && ver.BaseCatalogRevision > 0 {
+		return PluginVersion{}, fmt.Errorf("%w: catalog entry for %q was deleted since version was submitted", ErrConflict, ver.PluginKey)
 	}
 
 	res, err := tx.Exec(`
@@ -1027,12 +1045,12 @@ func scanPluginVersionTx(tx *sql.Tx, tenantID, versionID string) (PluginVersion,
 	err := tx.QueryRow(`
 		SELECT id, tenant_id, plugin_key, version, kind, source_type, status, update_policy,
 		       package_path, package_sha256, manifest_json, static_report_json, ai_report_json,
-		       uploaded_by, reviewed_by, review_note, workflow_instance_id, created_at_ms, updated_at_ms, revision
+		       uploaded_by, reviewed_by, review_note, workflow_instance_id, created_at_ms, updated_at_ms, revision, base_catalog_revision
 		FROM plugin_versions WHERE id = ? AND tenant_id = ?
 	`, versionID, tenantID).Scan(
 		&v.ID, &v.TenantID, &v.PluginKey, &v.Version, &v.Kind, &v.SourceType, &v.Status, &v.UpdatePolicy,
 		&v.PackagePath, &v.PackageSHA256, &manifestJSON, &staticJSON, &aiJSON,
-		&v.UploadedBy, &v.ReviewedBy, &v.ReviewNote, &v.WorkflowInstID, &v.CreatedAt, &v.UpdatedAt, &v.Revision,
+		&v.UploadedBy, &v.ReviewedBy, &v.ReviewNote, &v.WorkflowInstID, &v.CreatedAt, &v.UpdatedAt, &v.Revision, &v.BaseCatalogRevision,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PluginVersion{}, ErrNotFound

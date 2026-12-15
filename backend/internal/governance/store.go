@@ -853,6 +853,10 @@ func (s *Store) ReviewRequest(
 		catErr := tx.QueryRow(`SELECT revision, denied_tools_json FROM plugin_catalog_entries WHERE tenant_id = ? AND plugin_key = ?`, tenantID, req.PluginKey).
 			Scan(&existingRev, &existingDeniedJSON)
 		if errors.Is(catErr, sql.ErrNoRows) {
+			// P01: If caller expected an existing catalog revision (>0) but the entry was deleted, MUST return ErrConflict (do NOT resurrect deleted entry!)
+			if expectedCatalogRevision > 0 {
+				return PluginAccessRequest{}, ErrConflict
+			}
 			// Create new catalog entry WITHOUT copying req.Justification into description (A03)
 			if _, err := tx.Exec(`
 				INSERT INTO plugin_catalog_entries (

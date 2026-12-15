@@ -100,9 +100,10 @@ type PluginVersion struct {
 	ReviewedBy     string            `json:"reviewed_by,omitempty"`
 	ReviewNote     string            `json:"review_note,omitempty"`
 	WorkflowInstID string            `json:"workflow_instance_id,omitempty"`
-	CreatedAt      int64             `json:"created_at"`
-	UpdatedAt      int64             `json:"updated_at"`
-	Revision       int64             `json:"revision"`
+	CreatedAt           int64             `json:"created_at"`
+	UpdatedAt           int64             `json:"updated_at"`
+	Revision            int64             `json:"revision"`
+	BaseCatalogRevision int64             `json:"base_catalog_revision,omitempty"`
 }
 
 // SecurityAnalyzer abstracts the managed LLM security analysis step (P03).
@@ -194,7 +195,7 @@ func (a *GatewaySecurityAnalyzer) Analyze(ctx context.Context, tenantID string, 
 	}
 	reqPath := "/v1/chat/completions"
 	if routeKey := strings.TrimSpace(os.Getenv("PRAXIS_LLM_GATEWAY_ROUTE")); routeKey != "" {
-		reqPath = "/v1/routes/" + routeKey + "/v1/chat/completions"
+		reqPath = "/api/llm/routes/" + routeKey + "/v1/chat/completions"
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(a.Endpoint, "/")+reqPath, bytes.NewReader(encoded))
 	if err != nil {
@@ -204,8 +205,15 @@ func (a *GatewaySecurityAnalyzer) Analyze(ctx context.Context, tenantID string, 
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json")
 	httpReq.Header.Set("X-Praxis-Tenant-ID", tenantID)
+	httpReq.Header.Set("X-Praxis-Request-ID", fmt.Sprintf("p03-%s-%d", manifest.PluginKey, started.UnixNano()))
+	if wsID := strings.TrimSpace(os.Getenv("PRAXIS_LLM_GATEWAY_WORKSPACE_ID")); wsID != "" {
+		httpReq.Header.Set("X-Praxis-Workspace-ID", wsID)
+	}
 	if a.Token != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+a.Token)
+	}
+	if dpop := strings.TrimSpace(os.Getenv("PRAXIS_LLM_GATEWAY_DPOP")); dpop != "" {
+		httpReq.Header.Set("DPoP", dpop)
 	}
 
 	client := a.HTTPClient
