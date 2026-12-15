@@ -868,8 +868,8 @@ func (s *Store) ReviewRequest(
 		} else if catErr != nil {
 			return PluginAccessRequest{}, catErr
 		} else {
-			// Existing catalog entry: verify expected_catalog_revision if provided, and DO NOT overwrite description or denied_tools!
-			if expectedCatalogRevision > 0 && expectedCatalogRevision != existingRev {
+			// P01: Existing catalog entry MUST match exact expected_catalog_revision (0 is NOT allowed to bypass conflict check!)
+			if expectedCatalogRevision != existingRev {
 				return PluginAccessRequest{}, ErrConflict
 			}
 			// Reject if any requested approved tool is explicitly denied in the existing catalog

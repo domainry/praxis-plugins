@@ -303,12 +303,17 @@ func TestP01ApprovalConcurrencyAndScopedGrantAndP07Persistence(t *testing.T) {
 		t.Fatal("expected approving catalog-denied tool to be rejected")
 	}
 
-	// First valid approval succeeds
-	if _, err := store.ReviewRequest("t1", "admin-1", "", "r2", req.ID, "approved", "ok", []string{"list_issues"}, 0); err != nil {
+	// P01: Passing expectedCatalogRevision=0 when catalog entry already exists MUST fail with ErrConflict!
+	if _, err := store.ReviewRequest("t1", "admin-1", "", "r2-zero", req.ID, "approved", "ok", []string{"list_issues"}, 0); err != ErrConflict {
+		t.Fatalf("P01 expected ErrConflict when expectedCatalogRevision=0 for existing catalog entry, got %v", err)
+	}
+	catBefore, _ := store.GetCatalogEntry("t1", "github")
+	// First valid approval with exact catalog revision succeeds
+	if _, err := store.ReviewRequest("t1", "admin-1", "", "r2", req.ID, "approved", "ok", []string{"list_issues"}, catBefore.Revision); err != nil {
 		t.Fatalf("first approval failed: %v", err)
 	}
 	// Second concurrent/duplicate approval fails with ErrConflict
-	if _, err := store.ReviewRequest("t1", "admin-2", "", "r3", req.ID, "approved", "dup", []string{"list_issues"}, 0); err != ErrConflict {
+	if _, err := store.ReviewRequest("t1", "admin-2", "", "r3", req.ID, "approved", "dup", []string{"list_issues"}, catBefore.Revision); err != ErrConflict {
 		t.Fatalf("expected ErrConflict on second approval, got %v", err)
 	}
 

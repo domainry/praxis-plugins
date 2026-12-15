@@ -503,7 +503,7 @@ func (s *Store) AnalyzePackageVersion(ctx context.Context, tenantID, actor, requ
 
 // --- P04: Mandatory Admin Version Approval & Atomic Publish ---
 
-func (s *Store) ReviewPackageVersion(tenantID, actor, actorService, requestID, versionID, decision, reviewNote string) (PluginVersion, error) {
+func (s *Store) ReviewPackageVersion(tenantID, actor, actorService, requestID, versionID, decision, reviewNote string, actorRoles ...[]string) (PluginVersion, error) {
 	if decision != "approved" && decision != "rejected" {
 		return PluginVersion{}, errors.New("decision must be approved or rejected")
 	}
@@ -533,41 +533,64 @@ func (s *Store) ReviewPackageVersion(tenantID, actor, actorService, requestID, v
 	if ver.UploadedBy == actor && actor != "" {
 		return PluginVersion{}, errors.New("uploader self-approval is forbidden")
 	}
-	// F01: Enforce designated approvers from BOTH definition-level approver_users_json AND node-level Approvers of the pinned workflow definition version!
+	// F01: Enforce designated approvers (BOTH users AND roles) from pinned workflow definition version; missing definition blocks approval!
+	var callerRoles []string
+	if len(actorRoles) > 0 {
+		callerRoles = actorRoles[0]
+	}
+	hasAnyRole := func(allowedRoles []string) bool {
+		for _, want := range allowedRoles {
+			w := strings.TrimSpace(want)
+			if w == "" {
+				continue
+			}
+			for _, got := range callerRoles {
+				if strings.TrimSpace(got) == w {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	if ver.WorkflowInstID != "" {
 		var defID string
 		var defVer int
-		if err := tx.QueryRow(`SELECT definition_id, definition_version FROM workflow_instances WHERE id = ? AND tenant_id = ?`, ver.WorkflowInstID, tenantID).Scan(&defID, &defVer); err == nil && defID != "" {
-			var nodesJSON, approverUsersJSON, approverRolesJSON string
-			if err := tx.QueryRow(`SELECT nodes_json, approver_users_json, approver_roles_json FROM workflow_definitions WHERE id = ? AND tenant_id = ? AND version = ?`, defID, tenantID, defVer).Scan(&nodesJSON, &approverUsersJSON, &approverRolesJSON); err == nil {
-				defApproverUsers := unmarshalStringSlice(approverUsersJSON)
-				if len(defApproverUsers) > 0 {
-					designated := false
-					for _, a := range defApproverUsers {
+		if err := tx.QueryRow(`SELECT definition_id, definition_version FROM workflow_instances WHERE id = ? AND tenant_id = ?`, ver.WorkflowInstID, tenantID).Scan(&defID, &defVer); err != nil || defID == "" {
+			return PluginVersion{}, fmt.Errorf("%w: pinned workflow definition not found for instance %q", ErrForbidden, ver.WorkflowInstID)
+		}
+		var nodesJSON, approverUsersJSON, approverRolesJSON string
+		if err := tx.QueryRow(`SELECT nodes_json, approver_users_json, approver_roles_json FROM workflow_definitions WHERE id = ? AND tenant_id = ? AND version = ?`, defID, tenantID, defVer).Scan(&nodesJSON, &approverUsersJSON, &approverRolesJSON); err != nil {
+			return PluginVersion{}, fmt.Errorf("%w: workflow definition %q v%d not found", ErrForbidden, defID, defVer)
+		}
+		defApproverUsers := unmarshalStringSlice(approverUsersJSON)
+		defApproverRoles := unmarshalStringSlice(approverRolesJSON)
+		if len(defApproverUsers) > 0 || len(defApproverRoles) > 0 {
+			userOK := false
+			for _, a := range defApproverUsers {
+				if strings.TrimSpace(a) == actor {
+					userOK = true
+					break
+				}
+			}
+			roleOK := len(defApproverRoles) > 0 && hasAnyRole(defApproverRoles)
+			if !userOK && !roleOK {
+				return PluginVersion{}, fmt.Errorf("%w: actor %q does not satisfy workflow definition v%d approver_users/approver_roles", ErrForbidden, actor, defVer)
+			}
+		}
+		var nodes []WorkflowNode
+		if json.Unmarshal([]byte(nodesJSON), &nodes) == nil {
+			for _, node := range nodes {
+				if node.Kind == "admin_approval" && (len(node.Approvers) > 0 || len(node.Roles) > 0) {
+					userOK := false
+					for _, a := range node.Approvers {
 						if strings.TrimSpace(a) == actor {
-							designated = true
+							userOK = true
 							break
 						}
 					}
-					if !designated {
-						return PluginVersion{}, fmt.Errorf("%w: actor %q is not in workflow definition v%d approver_users", ErrForbidden, actor, defVer)
-					}
-				}
-				var nodes []WorkflowNode
-				if json.Unmarshal([]byte(nodesJSON), &nodes) == nil {
-					for _, node := range nodes {
-						if node.Kind == "admin_approval" && len(node.Approvers) > 0 {
-							designated := false
-							for _, a := range node.Approvers {
-								if strings.TrimSpace(a) == actor {
-									designated = true
-									break
-								}
-							}
-							if !designated {
-								return PluginVersion{}, fmt.Errorf("%w: actor %q is not designated in workflow definition v%d", ErrForbidden, actor, defVer)
-							}
-						}
+					roleOK := len(node.Roles) > 0 && hasAnyRole(node.Roles)
+					if !userOK && !roleOK {
+						return PluginVersion{}, fmt.Errorf("%w: actor %q is not designated in workflow definition v%d approval node", ErrForbidden, actor, defVer)
 					}
 				}
 			}
@@ -576,7 +599,15 @@ func (s *Store) ReviewPackageVersion(tenantID, actor, actorService, requestID, v
 	now := time.Now().UTC().UnixMilli()
 
 	if decision == "rejected" {
-		res, err := tx.Exec(`
+		// P04: Emergency-revoked/blocked plugins MUST NOT be silently re-enabled by approving an older pending version!
+	var existingCatalogStatus string
+	if catStatusErr := tx.QueryRow(`SELECT status FROM plugin_catalog_entries WHERE tenant_id = ? AND plugin_key = ?`, tenantID, ver.PluginKey).Scan(&existingCatalogStatus); catStatusErr == nil {
+		if existingCatalogStatus == StatusBlocked || existingCatalogStatus == "revoked" || existingCatalogStatus == "disabled" {
+			return PluginVersion{}, fmt.Errorf("%w: plugin %q is %s and cannot be published until explicitly unblocked", ErrConflict, ver.PluginKey, existingCatalogStatus)
+		}
+	}
+
+	res, err := tx.Exec(`
 			UPDATE plugin_versions SET status = ?, reviewed_by = ?, review_note = ?, updated_at_ms = ?, revision = revision + 1
 			WHERE id = ? AND tenant_id = ? AND status = ?
 		`, VersionRejected, actor, reviewNote, now, versionID, tenantID, VersionAnalyzed)
@@ -619,6 +650,14 @@ func (s *Store) ReviewPackageVersion(tenantID, actor, actorService, requestID, v
 	for i := range ver.Manifest.Tools {
 		if ver.Manifest.Tools[i] != ver.AIReport.ReadWriteScope[i] {
 			return PluginVersion{}, errors.New("cannot publish: manifest tools do not match reviewed scope")
+		}
+	}
+
+	// P04: Emergency-revoked/blocked plugins MUST NOT be silently re-enabled by approving an older pending version!
+	var existingCatalogStatus string
+	if catStatusErr := tx.QueryRow(`SELECT status FROM plugin_catalog_entries WHERE tenant_id = ? AND plugin_key = ?`, tenantID, ver.PluginKey).Scan(&existingCatalogStatus); catStatusErr == nil {
+		if existingCatalogStatus == StatusBlocked || existingCatalogStatus == "revoked" || existingCatalogStatus == "disabled" {
+			return PluginVersion{}, fmt.Errorf("%w: plugin %q is %s and cannot be published until explicitly unblocked", ErrConflict, ver.PluginKey, existingCatalogStatus)
 		}
 	}
 
@@ -758,8 +797,8 @@ func (s *Store) RevokePluginPackage(tenantID, actor, actorService, requestID, pl
 	if err != nil {
 		return err
 	}
-	_, _ = tx.Exec(`UPDATE plugin_versions SET status = ?, updated_at_ms = ?, revision = revision + 1 WHERE tenant_id = ? AND plugin_key = ? AND status = ?`,
-		VersionRevoked, now, tenantID, pluginKey, VersionPublished)
+	_, _ = tx.Exec(`UPDATE plugin_versions SET status = ?, updated_at_ms = ?, revision = revision + 1 WHERE tenant_id = ? AND plugin_key = ? AND status IN (?, ?, ?)`,
+		VersionRevoked, now, tenantID, pluginKey, VersionPublished, VersionPendingAnalysis, VersionAnalyzed)
 	_ = appendAuditTx(tx, tenantID, requestID, actor, actorService, "package.revoked", pluginKey, "", "succeeded", reason, now)
 	return tx.Commit()
 }

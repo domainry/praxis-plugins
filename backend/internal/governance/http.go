@@ -405,7 +405,7 @@ func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
 			return
 		}
-		ver, err := store.ReviewPackageVersion(caller.TenantID, caller.UserID, caller.ActorService, requestIDFromRequest(r), r.PathValue("version_id"), body.Decision, body.ReviewNote)
+		ver, err := store.ReviewPackageVersion(caller.TenantID, caller.UserID, caller.ActorService, requestIDFromRequest(r), r.PathValue("version_id"), body.Decision, body.ReviewNote, caller.Roles)
 		if err != nil {
 			if errors.Is(err, ErrConflict) {
 				writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})

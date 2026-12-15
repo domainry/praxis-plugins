@@ -185,13 +185,18 @@ func (a *GatewaySecurityAnalyzer) Analyze(ctx context.Context, tenantID string, 
 			},
 		},
 		"temperature": 0,
+		"max_tokens":  1024,
 	}
 	encoded, err := json.Marshal(reqBody)
 	if err != nil {
 		baseReport.Error = err.Error()
 		return baseReport, err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(a.Endpoint, "/")+"/v1/chat/completions", bytes.NewReader(encoded))
+	reqPath := "/v1/chat/completions"
+	if routeKey := strings.TrimSpace(os.Getenv("PRAXIS_LLM_GATEWAY_ROUTE")); routeKey != "" {
+		reqPath = "/v1/routes/" + routeKey + "/v1/chat/completions"
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(a.Endpoint, "/")+reqPath, bytes.NewReader(encoded))
 	if err != nil {
 		baseReport.Error = err.Error()
 		return baseReport, err

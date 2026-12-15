@@ -161,13 +161,18 @@ func TestPhase2SkillAndBundleLifecycleP02P03P04P05F01F02H02(t *testing.T) {
 			t.Fatalf("%s expected self-approval rejection", tc.kind)
 		}
 
-		// 4. Admin approves v1 -> published atomically + workflow instance completed!
-		v1, err = store.ReviewPackageVersion("t1", "admin-1", "", "trace-"+tc.pluginKey+"-pub", v1.ID, "approved", "verified")
+		// 3b. F01: Admin WITHOUT required workflow role ("enterprise_admin") MUST be rejected!
+		if _, err := store.ReviewPackageVersion("t1", "admin-no-role", "", "trace-norole", v1.ID, "approved", "no role", []string{"viewer"}); err == nil {
+			t.Fatalf("%s expected F01 role rejection when actor lacks designated role", tc.kind)
+		}
+
+		// 4. Admin WITH designated role approves v1 -> published atomically + workflow instance completed!
+		v1, err = store.ReviewPackageVersion("t1", "admin-1", "", "trace-"+tc.pluginKey+"-pub", v1.ID, "approved", "verified", []string{"praxis_tenant_administrator"})
 		if err != nil || v1.Status != VersionPublished {
 			t.Fatalf("%s admin approve v1 failed: %+v err=%v", tc.kind, v1, err)
 		}
 		// Duplicate approval -> ErrConflict
-		if _, err := store.ReviewPackageVersion("t1", "admin-2", "", "trace-dup", v1.ID, "approved", "dup"); err != ErrConflict {
+		if _, err := store.ReviewPackageVersion("t1", "admin-2", "", "trace-dup", v1.ID, "approved", "dup", []string{"praxis_tenant_administrator"}); err != ErrConflict {
 			t.Fatalf("%s expected ErrConflict on duplicate approval, got %v", tc.kind, err)
 		}
 
@@ -194,7 +199,7 @@ func TestPhase2SkillAndBundleLifecycleP02P03P04P05F01F02H02(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := store.ReviewPackageVersion("t1", "admin-1", "", "trace-v2-rej", v2.ID, "rejected", "excessive scope"); err != nil {
+		if _, err := store.ReviewPackageVersion("t1", "admin-1", "", "trace-v2-rej", v2.ID, "rejected", "excessive scope", []string{"praxis_tenant_administrator"}); err != nil {
 			t.Fatal(err)
 		}
 		_, metaAfterRej, err := store.DownloadEmployeePackage("t1", tc.pluginKey, emp)
@@ -218,12 +223,30 @@ func TestPhase2SkillAndBundleLifecycleP02P03P04P05F01F02H02(t *testing.T) {
 			t.Fatalf("expected real notification delivery to succeed, got %+v err=%v", ntf1, err)
 		}
 
-		// 8. P05: Emergency revoke immediately blocks download & runtime access
+		// 8. P04 + P05: Upload & analyze v3 (3.0.0), then emergency revoke -> approving v3 MUST fail and plugin stays blocked!
+		v3Files := make(map[string]string, len(tc.v2Files))
+		for k, v := range tc.v2Files {
+			v3Files[k] = strings.ReplaceAll(v, "2.0.0", "3.0.0")
+		}
+		v3Zip := buildTestZip(t, v3Files)
+		v3, err := store.UploadPackageVersion(context.Background(), "t1", "uploader-1", "", "trace-v3-up", tc.kind, v3Zip, "notify")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.AnalyzePackageVersion(context.Background(), "t1", "scanner-1", "trace-v3-an", v3.ID, nil, realAnalyzer); err != nil {
+			t.Fatal(err)
+		}
 		if err := store.RevokePluginPackage("t1", "admin-1", "", "trace-rev", tc.pluginKey, "security incident"); err != nil {
 			t.Fatal(err)
 		}
 		if _, _, err := store.DownloadEmployeePackage("t1", tc.pluginKey, emp); err == nil {
 			t.Fatalf("%s should fail immediately after emergency revoke", tc.kind)
+		}
+		if _, err := store.ReviewPackageVersion("t1", "admin-1", "", "trace-v3-hijack", v3.ID, "approved", "try revive", []string{"praxis_tenant_administrator"}); err == nil {
+			t.Fatalf("%s P04 VIOLATION: approving pre-revoke version revived emergency-revoked plugin!", tc.kind)
+		}
+		if _, _, err := store.DownloadEmployeePackage("t1", tc.pluginKey, emp); err == nil {
+			t.Fatalf("%s P04 VIOLATION: revoked plugin became downloadable again!", tc.kind)
 		}
 
 		// 9. H02: Full lifecycle audit trace for this plugin_key
