@@ -16,12 +16,13 @@ func main() {
 	}
 	dataFile := os.Getenv("PRAXIS_PLUGINS_DATA")
 	if dataFile == "" {
-		dataFile = filepath.Join("data", "plugins-governance.json")
+		dataFile = filepath.Join("data", "plugins-governance.sqlite")
 	}
 	store, err := governance.NewStore(dataFile)
 	if err != nil {
 		log.Fatalf("init praxis-plugins store: %v", err)
 	}
+	defer func() { _ = store.Close() }()
 	log.Printf("praxis-plugins listening on http://%s (data=%s)", addr, dataFile)
 	if err := http.ListenAndServe(addr, governance.NewHandler(store)); err != nil {
 		log.Fatalf("server exited: %v", err)

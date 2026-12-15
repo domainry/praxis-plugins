@@ -1,14 +1,16 @@
 import { createHash } from "node:crypto";
-import { copyFile, readFile, writeFile } from "node:fs/promises";
+import { copyFile, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const src = resolve(root, "src/index.js");
 const outputDir = resolve(root, "../backend/internal/governance/assets");
-const entry = "praxis-plugins-module.v0.1.0.js";
-const moduleBasePath = "/praxis/modules/praxis-plugins/0.1.0";
+const version = "0.2.0";
+const entry = `praxis-plugins-module.v${version}.js`;
+const moduleBasePath = `/praxis/modules/praxis-plugins/${version}`;
 
+await rm(resolve(outputDir, "praxis-plugins-module.v0.1.0.js"), { force: true });
 await copyFile(src, resolve(outputDir, entry));
 const bytes = await readFile(resolve(outputDir, entry));
 const digest = createHash("sha256").update(bytes).digest("hex");
@@ -18,62 +20,28 @@ const descriptor = {
   schema: "praxis-console-source-module-v1",
   module_key: "praxis-plugins",
   owner_service: "praxis-plugins",
-  version: "0.1.0",
+  version,
   shell_contract_version: "praxis-console-shell-v1",
   frontend_entry: `${moduleBasePath}/${entry}`,
   content_digest_sha256: digest,
   integrity,
   routes: [
     {
-      path: "/plugins/catalog",
-      export: "mountPraxisPluginsCatalogModule",
-      required_capabilities: ["identity.roles.search"],
-    },
-    {
-      path: "/plugins/approvals",
-      export: "mountPraxisPluginsApprovalsModule",
-      required_capabilities: ["identity.roles.search"],
-    },
-    {
-      path: "/plugins/policies",
-      export: "mountPraxisPluginsPolicyModule",
+      path: "/plugins",
+      export: "mountPraxisPluginsModule",
       required_capabilities: ["identity.roles.search"],
     },
   ],
   navigation: [
     {
       group: "security",
-      key: "plugins-catalog",
-      route: "/plugins/catalog",
+      key: "plugins-management",
+      route: "/plugins",
       icon: "boxes",
       labels: {
-        "en-US": "Skills and MCP Allowlist",
-        "zh-CN": "Skill 与 MCP 白名单",
-        "ja-JP": "Skill・MCP 許可リスト",
-      },
-      required_capabilities: ["identity.roles.search"],
-    },
-    {
-      group: "security",
-      key: "plugins-approvals",
-      route: "/plugins/approvals",
-      icon: "shield-check",
-      labels: {
-        "en-US": "Skills and MCP Approvals",
-        "zh-CN": "Skill 与 MCP 审批",
-        "ja-JP": "Skill・MCP 承認",
-      },
-      required_capabilities: ["identity.roles.search"],
-    },
-    {
-      group: "security",
-      key: "plugins-policies",
-      route: "/plugins/policies",
-      icon: "lock-keyhole",
-      labels: {
-        "en-US": "Skills and MCP Policies",
-        "zh-CN": "Skill 与 MCP 策略",
-        "ja-JP": "Skill・MCP ポリシー",
+        "en-US": "Plugin Management",
+        "zh-CN": "插件管理",
+        "ja-JP": "プラグイン管理",
       },
       required_capabilities: ["identity.roles.search"],
     },

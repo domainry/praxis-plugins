@@ -3,18 +3,19 @@ package governance
 import (
 	"embed"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"net/http"
 	"strconv"
 	"strings"
 )
 
-func parsePageParams(r *http.Request) (int, int, bool) {
+func parsePageParams(r *http.Request) (int, int) {
 	q := r.URL.Query()
 	rawPage := strings.TrimSpace(q.Get("page"))
 	rawSize := strings.TrimSpace(q.Get("page_size"))
 	if rawPage == "" && rawSize == "" {
-		return 1, 0, false
+		return 1, 0
 	}
 	page := 1
 	if v, err := strconv.Atoi(rawPage); err == nil && v > 0 {
@@ -27,44 +28,11 @@ func parsePageParams(r *http.Request) (int, int, bool) {
 		}
 		size = v
 	}
-	return page, size, true
-}
-
-func paginateSlice[T any](items []T, page, pageSize int, enabled bool) ([]T, int, int, int) {
-	total := len(items)
-	if !enabled {
-		return items, total, 1, total
-	}
-	start := (page - 1) * pageSize
-	if start >= total {
-		return []T{}, total, page, pageSize
-	}
-	end := start + pageSize
-	if end > total {
-		end = total
-	}
-	return items[start:end], total, page, pageSize
+	return page, size
 }
 
 //go:embed all:assets
 var embeddedAssets embed.FS
-
-func tenantFromRequest(r *http.Request) string {
-	if t := strings.TrimSpace(r.Header.Get("X-Praxis-Tenant-ID")); t != "" {
-		return t
-	}
-	if t := strings.TrimSpace(r.URL.Query().Get("tenant_id")); t != "" {
-		return t
-	}
-	return "default"
-}
-
-func actorFromRequest(r *http.Request) string {
-	if a := strings.TrimSpace(r.Header.Get("X-Praxis-Actor")); a != "" {
-		return a
-	}
-	return "enterprise_admin"
-}
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -72,7 +40,51 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
-func NewHandler(store *Store) http.Handler {
+func writeAuthError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrUnauthenticated):
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthenticated", "message": "需要有效身份认证"})
+	case errors.Is(err, ErrCrossTenant):
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "cross_tenant_forbidden", "message": "禁止跨租户访问"})
+	default:
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden", "message": "无权执行此操作"})
+	}
+}
+
+func requestIDFromRequest(r *http.Request) string {
+	for _, h := range []string{"X-Request-ID", "X-Praxis-Request-ID", "Idempotency-Key"} {
+		if v := strings.TrimSpace(r.Header.Get(h)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
+	var auth IdentityVerifier
+	if len(verifier) > 0 && verifier[0] != nil {
+		auth = verifier[0]
+	} else {
+		auth = NewPraxisIdentityVerifierFromEnv()
+	}
+
+	requireAuth := func(requiredCaps ...string) func(func(http.ResponseWriter, *http.Request, CallerIdentity)) http.HandlerFunc {
+		return func(next func(http.ResponseWriter, *http.Request, CallerIdentity)) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				caller, err := auth.Authenticate(r.Context(), r)
+				if err != nil {
+					writeAuthError(w, err)
+					return
+				}
+				if len(requiredCaps) > 0 && !caller.HasAnyCapability(requiredCaps...) {
+					writeAuthError(w, ErrForbidden)
+					return
+				}
+				next(w, r, caller)
+			}
+		}
+	}
+
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /live", func(w http.ResponseWriter, _ *http.Request) {
@@ -82,148 +94,281 @@ func NewHandler(store *Store) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "service": "praxis-plugins"})
 	})
 
-	// Admin Console Management APIs (/api/plugins-management/v1/*)
-	mux.HandleFunc("GET /api/plugins-management/v1/catalog", func(w http.ResponseWriter, r *http.Request) {
-		tenant := tenantFromRequest(r)
-		onlyApproved := r.URL.Query().Get("approved_only") == "true"
-		all := store.ListCatalog(tenant, onlyApproved)
-		page, size, paged := parsePageParams(r)
-		items, total, curPage, curSize := paginateSlice(all, page, size, paged)
+	// Admin & Employee Management APIs (/api/plugins-management/v1/*)
+	mux.HandleFunc("GET /api/plugins-management/v1/catalog", requireAuth(CapCatalogRead, CapCatalogPublish, CapPolicyManage)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		isAdmin := caller.HasAnyCapability(CapCatalogPublish, CapPolicyManage, CapRequestReview)
+		onlyApproved := r.URL.Query().Get("approved_only") == "true" || !isAdmin
+		kind := r.URL.Query().Get("kind")
+		search := r.URL.Query().Get("q")
+		page, size := parsePageParams(r)
+		items, total, err := store.ListCatalogPaged(caller.TenantID, onlyApproved, kind, search, page, size)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		if !isAdmin {
+			allowed := store.ListApprovedCatalogForSubject(caller.TenantID, caller.SubjectContext())
+			allowedSet := make(map[string]struct{}, len(allowed))
+			for _, e := range allowed {
+				allowedSet[e.PluginKey] = struct{}{}
+			}
+			filtered := make([]CatalogEntry, 0, len(items))
+			for _, e := range items {
+				if _, ok := allowedSet[e.PluginKey]; ok {
+					filtered = append(filtered, e)
+				}
+			}
+			items = filtered
+			total = len(allowed)
+		}
+		curSize := size
+		if curSize == 0 {
+			curSize = total
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"items":     items,
 			"total":     total,
-			"page":      curPage,
+			"page":      page,
 			"page_size": curSize,
-			"policy":    store.GetPolicy(tenant),
+			"policy":    store.GetPolicy(caller.TenantID),
 		})
-	})
+	}))
 
-	mux.HandleFunc("PUT /api/plugins-management/v1/catalog/{plugin_key}", func(w http.ResponseWriter, r *http.Request) {
-		tenant := tenantFromRequest(r)
-		actor := actorFromRequest(r)
+	mux.HandleFunc("PUT /api/plugins-management/v1/catalog/{plugin_key}", requireAuth(CapCatalogPublish)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
 		var entry CatalogEntry
 		if err := json.NewDecoder(r.Body).Decode(&entry); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
 			return
 		}
 		entry.PluginKey = r.PathValue("plugin_key")
-		saved, err := store.UpsertCatalogEntry(tenant, actor, entry)
+		saved, err := store.UpsertCatalogEntry(caller.TenantID, caller.UserID, caller.ActorService, requestIDFromRequest(r), entry)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusOK, saved)
-	})
+	}))
 
-	mux.HandleFunc("DELETE /api/plugins-management/v1/catalog/{plugin_key}", func(w http.ResponseWriter, r *http.Request) {
-		tenant := tenantFromRequest(r)
-		actor := actorFromRequest(r)
+	mux.HandleFunc("DELETE /api/plugins-management/v1/catalog/{plugin_key}", requireAuth(CapCatalogPublish)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
 		key := r.PathValue("plugin_key")
-		if err := store.DeleteCatalogEntry(tenant, actor, key); err != nil {
+		if err := store.DeleteCatalogEntry(caller.TenantID, caller.UserID, caller.ActorService, requestIDFromRequest(r), key); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"deleted": key})
-	})
+	}))
 
-	mux.HandleFunc("GET /api/plugins-management/v1/policy", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, store.GetPolicy(tenantFromRequest(r)))
-	})
+	mux.HandleFunc("GET /api/plugins-management/v1/policy", requireAuth(CapCatalogRead, CapPolicyManage)(func(w http.ResponseWriter, _ *http.Request, caller CallerIdentity) {
+		writeJSON(w, http.StatusOK, store.GetPolicy(caller.TenantID))
+	}))
 
-	mux.HandleFunc("PUT /api/plugins-management/v1/policy", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("PUT /api/plugins-management/v1/policy", requireAuth(CapPolicyManage)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
 		var body TenantPolicy
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
 			return
 		}
-		saved, err := store.UpdatePolicy(tenantFromRequest(r), actorFromRequest(r), body)
+		saved, err := store.UpdatePolicy(caller.TenantID, caller.UserID, caller.ActorService, requestIDFromRequest(r), body)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusOK, saved)
-	})
+	}))
 
-	mux.HandleFunc("GET /api/plugins-management/v1/requests", func(w http.ResponseWriter, r *http.Request) {
-		all := store.ListRequests(tenantFromRequest(r))
-		page, size, paged := parsePageParams(r)
-		items, total, curPage, curSize := paginateSlice(all, page, size, paged)
-		writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total, "page": curPage, "page_size": curSize})
-	})
+	mux.HandleFunc("GET /api/plugins-management/v1/requests", requireAuth(CapCatalogRead, CapRequestCreate, CapRequestReview)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		onlyForUser := ""
+		if !caller.HasCapability(CapRequestReview) {
+			onlyForUser = caller.UserID
+		}
+		statusFilter := strings.TrimSpace(r.URL.Query().Get("status"))
+		page, size := parsePageParams(r)
+		items, total, err := store.ListRequestsPaged(caller.TenantID, onlyForUser, statusFilter, page, size)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		curSize := size
+		if curSize == 0 {
+			curSize = total
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total, "page": page, "page_size": curSize})
+	}))
 
-	mux.HandleFunc("POST /api/plugins-management/v1/requests", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/plugins-management/v1/requests", requireAuth(CapRequestCreate)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
 		var req PluginAccessRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
 			return
 		}
-		created, err := store.CreateRequest(tenantFromRequest(r), actorFromRequest(r), req)
+		created, err := store.CreateRequest(caller.TenantID, caller.UserID, caller.ActorService, requestIDFromRequest(r), req)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusCreated, created)
-	})
+	}))
 
-	mux.HandleFunc("POST /api/plugins-management/v1/requests/{id}/review", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/plugins-management/v1/requests/{id}/review", requireAuth(CapRequestReview)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
 		var body struct {
-			Decision     string   `json:"decision"`
-			ReviewNote   string   `json:"review_note"`
-			AllowedTools []string `json:"allowed_tools,omitempty"`
+			Decision                string   `json:"decision"`
+			ReviewNote              string   `json:"review_note"`
+			AllowedTools            []string `json:"allowed_tools,omitempty"`
+			ExpectedCatalogRevision int64    `json:"expected_catalog_revision,omitempty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
 			return
 		}
-		updated, err := store.ReviewRequest(tenantFromRequest(r), actorFromRequest(r), r.PathValue("id"), body.Decision, body.ReviewNote, body.AllowedTools)
+		updated, err := store.ReviewRequest(
+			caller.TenantID, caller.UserID, caller.ActorService, requestIDFromRequest(r),
+			r.PathValue("id"), body.Decision, body.ReviewNote, body.AllowedTools, body.ExpectedCatalogRevision,
+		)
 		if err != nil {
+			if errors.Is(err, ErrConflict) {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+				return
+			}
+			if errors.Is(err, ErrNotFound) {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+				return
+			}
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusOK, updated)
-	})
+	}))
 
-	mux.HandleFunc("GET /api/plugins-management/v1/audit", func(w http.ResponseWriter, r *http.Request) {
-		all := store.ListAudit(tenantFromRequest(r))
-		page, size, paged := parsePageParams(r)
-		items, total, curPage, curSize := paginateSlice(all, page, size, paged)
-		writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total, "page": curPage, "page_size": curSize})
-	})
+	// A02 Shared Authorization Rules & Employee Permission Preview
+	mux.HandleFunc("GET /api/plugins-management/v1/authorization/rules", requireAuth(CapPolicyManage, CapCatalogPublish, CapRequestReview)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		pluginKey := strings.TrimSpace(r.URL.Query().Get("plugin_key"))
+		rules, err := store.ListAuthRules(caller.TenantID, pluginKey)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": rules, "total": len(rules)})
+	}))
 
-	// Runtime Policy Enforcement APIs consumed by praxis-recorder
-	mux.HandleFunc("GET /v1/approved-catalog", func(w http.ResponseWriter, r *http.Request) {
-		tenant := tenantFromRequest(r)
-		items := store.ListCatalog(tenant, true)
+	mux.HandleFunc("PUT /api/plugins-management/v1/authorization/rules", requireAuth(CapPolicyManage)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		var rule AuthRule
+		if err := json.NewDecoder(r.Body).Decode(&rule); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+			return
+		}
+		saved, err := store.UpsertAuthRule(caller.TenantID, caller.UserID, caller.ActorService, requestIDFromRequest(r), rule)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, saved)
+	}))
+
+	mux.HandleFunc("DELETE /api/plugins-management/v1/authorization/rules/{id}", requireAuth(CapPolicyManage)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		if err := store.DeleteAuthRule(caller.TenantID, caller.UserID, caller.ActorService, requestIDFromRequest(r), r.PathValue("id")); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"deleted": r.PathValue("id")})
+	}))
+
+	mux.HandleFunc("POST /api/plugins-management/v1/authorization/preview", requireAuth(CapPolicyManage, CapRequestReview)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		var body struct {
+			UserID         string   `json:"user_id"`
+			OrgIDs         []string `json:"org_ids,omitempty"`
+			AncestorOrgIDs []string `json:"ancestor_org_ids,omitempty"`
+			Roles          []string `json:"roles,omitempty"`
+			PluginKey      string   `json:"plugin_key,omitempty"`
+			Action         string   `json:"action,omitempty"`
+			ToolName       string   `json:"tool_name,omitempty"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+			return
+		}
+		subject := SubjectContext{
+			TenantID:       caller.TenantID,
+			UserID:         strings.TrimSpace(body.UserID),
+			OrgIDs:         body.OrgIDs,
+			AncestorOrgIDs: body.AncestorOrgIDs,
+			Roles:          body.Roles,
+		}
+		action := strings.TrimSpace(body.Action)
+		if action == "" {
+			action = ActionUse
+		}
+		if strings.TrimSpace(body.PluginKey) != "" {
+			decision := store.EvaluateSubjectAccess(caller.TenantID, body.PluginKey, action, body.ToolName, subject)
+			writeJSON(w, http.StatusOK, decision)
+			return
+		}
+		all := store.ListCatalog(caller.TenantID, false)
+		decisions := make([]AccessDecision, 0, len(all))
+		for _, entry := range all {
+			decisions = append(decisions, store.EvaluateSubjectAccess(caller.TenantID, entry.PluginKey, action, body.ToolName, subject))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"subject": subject, "action": action, "items": decisions, "total": len(decisions)})
+	}))
+
+	mux.HandleFunc("GET /api/plugins-management/v1/audit", requireAuth(CapAuditRead, CapPolicyManage)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		q := r.URL.Query()
+		sinceMs, _ := strconv.ParseInt(strings.TrimSpace(q.Get("since_ms")), 10, 64)
+		untilMs, _ := strconv.ParseInt(strings.TrimSpace(q.Get("until_ms")), 10, 64)
+		filter := AuditFilter{
+			Actor:     strings.TrimSpace(q.Get("actor")),
+			TargetKey: strings.TrimSpace(q.Get("target_key")),
+			RequestID: strings.TrimSpace(q.Get("request_id")),
+			Action:    strings.TrimSpace(q.Get("action")),
+			SinceMs:   sinceMs,
+			UntilMs:   untilMs,
+		}
+		page, size := parsePageParams(r)
+		items, total, err := store.ListAuditPaged(caller.TenantID, filter, page, size)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		curSize := size
+		if curSize == 0 {
+			curSize = total
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total, "page": page, "page_size": curSize})
+	}))
+
+	// Runtime Policy Enforcement APIs consumed by praxis-recorder / praxis-client / praxis-code
+	mux.HandleFunc("GET /v1/approved-catalog", requireAuth(CapCatalogRead)(func(w http.ResponseWriter, _ *http.Request, caller CallerIdentity) {
+		items := store.ListApprovedCatalogForSubject(caller.TenantID, caller.SubjectContext())
 		writeJSON(w, http.StatusOK, map[string]any{
-			"tenant_id": tenant,
-			"policy":    store.GetPolicy(tenant),
+			"tenant_id": caller.TenantID,
+			"policy":    store.GetPolicy(caller.TenantID),
 			"items":     items,
 			"total":     len(items),
 		})
-	})
+	}))
 
-	mux.HandleFunc("POST /v1/evaluate/tool", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /v1/evaluate/tool", requireAuth(CapCatalogRead)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
 		var body struct {
 			TenantID  string `json:"tenant_id"`
 			PluginKey string `json:"plugin_key"`
+			Action    string `json:"action"`
 			ToolName  string `json:"tool_name"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
 			return
 		}
-		tenant := strings.TrimSpace(body.TenantID)
-		if tenant == "" {
-			tenant = tenantFromRequest(r)
+		if reqTenant := strings.TrimSpace(body.TenantID); reqTenant != "" && reqTenant != caller.TenantID {
+			writeAuthError(w, ErrCrossTenant)
+			return
 		}
-		res := store.EvaluateTool(tenant, body.PluginKey, body.ToolName)
+		res := store.EvaluateToolForSubject(caller.TenantID, body.PluginKey, body.Action, body.ToolName, caller.SubjectContext())
 		writeJSON(w, http.StatusOK, res)
-	})
+	}))
 
-	// Serve Source Owner Console Module assets (/praxis/modules/praxis-plugins/0.1.0/*)
+	// Serve Source Owner Console Module assets (/praxis/modules/praxis-plugins/0.2.0/*)
 	if sub, err := fs.Sub(embeddedAssets, "assets"); err == nil {
 		fileServer := http.FileServer(http.FS(sub))
-		mux.Handle("GET /praxis/modules/praxis-plugins/0.1.0/", http.StripPrefix("/praxis/modules/praxis-plugins/0.1.0/", fileServer))
+		mux.Handle("GET /praxis/modules/praxis-plugins/0.2.0/", http.StripPrefix("/praxis/modules/praxis-plugins/0.2.0/", fileServer))
 	}
 
 	return mux
