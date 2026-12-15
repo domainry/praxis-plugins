@@ -715,6 +715,52 @@ export function mountPraxisPluginsModule(container, host) {
         ),
         el("div", { style: { fontSize: "13px", color: "#475569" } }, selectedPlugin.description || "—"),
         el("strong", { style: { fontSize: "13px" } }, t.rulesTitle),
+        (() => {
+          let effect = "allow";
+          let scopeType = "all";
+          let scopeId = "";
+          let includeSubOrgs = false;
+          let actionsCsv = "use,read";
+          const inp = { padding: "5px 8px", borderRadius: "6px", border: "1px solid #cbd5e1", fontSize: "12px" };
+          return el("div", { style: { display: "flex", flexWrap: "wrap", gap: "6px", alignItems: "center", padding: "8px", background: "#f8fafc", borderRadius: "8px" } },
+            el("select", { style: inp, onChange: (e) => { effect = e.target.value; } },
+              el("option", { value: "allow" }, "允许 (allow)"),
+              el("option", { value: "deny" }, "显式拒绝 (deny)"),
+            ),
+            el("select", { style: inp, onChange: (e) => { scopeType = e.target.value; } },
+              el("option", { value: "all" }, "全员 (all)"),
+              el("option", { value: "organization" }, "组织 (organization)"),
+              el("option", { value: "role" }, "角色 (role)"),
+              el("option", { value: "user" }, "员工 (user)"),
+            ),
+            el("input", { placeholder: "范围 ID（非全员必填）", style: inp, onInput: (e) => { scopeId = e.target.value; } }),
+            el("input", { value: actionsCsv, placeholder: "动作: use,auto_invoke,read,write", style: inp, onInput: (e) => { actionsCsv = e.target.value; } }),
+            el("label", { style: { display: "inline-flex", alignItems: "center", gap: "4px", fontSize: "12px" } },
+              el("input", { type: "checkbox", onChange: (e) => { includeSubOrgs = e.target.checked; } }), "含下级组织",
+            ),
+            el("button", {
+              type: "button",
+              onClick: async () => {
+                try {
+                  errorMsg = "";
+                  await apiRequest(host, "/api/plugins-management/v1/authorization/rules", {
+                    method: "PUT",
+                    body: JSON.stringify({
+                      plugin_key: selectedPlugin.plugin_key,
+                      effect,
+                      scope_type: scopeType,
+                      scope_id: scopeType === "all" ? "" : scopeId.trim(),
+                      include_sub_orgs: includeSubOrgs,
+                      actions: actionsCsv.split(",").map((s) => s.trim()).filter(Boolean),
+                    }),
+                  });
+                  void render();
+                } catch (e) { errorMsg = e.message; void render(); }
+              },
+              style: { padding: "5px 12px", borderRadius: "6px", border: "0", background: "#2563eb", color: "#fff", fontSize: "12px", cursor: "pointer" },
+            }, t.addRule),
+          );
+        })(),
         rules.length === 0 ? el("div", { style: { fontSize: "12px", color: "#64748b" } }, "暂无自定义规则（按默认企业策略执行）。") :
           el("ul", { style: { margin: "0", paddingLeft: "18px", fontSize: "13px" } },
             ...rules.map((r) => el("li", { style: { marginBottom: "4px" } },
