@@ -1,11 +1,16 @@
 package governance
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
+	"os"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -196,28 +201,39 @@ func (s *Store) GetWebToolsConfig(tenantID string) (WebToolsConfig, error) {
 	return cfg, nil
 }
 
-// EvaluateWebToolCall enforces W01: separate web_search vs web_fetch permission + domain allow/block list + audit.
+// EvaluateWebToolCall enforces W01: separate web_search vs web_fetch permission + domain allow/block list + audit (both allow & deny).
 func (s *Store) EvaluateWebToolCall(tenantID, requestID string, subject SubjectContext, toolName, targetURL string) AccessDecision {
+	auditDecision := func(dec AccessDecision) AccessDecision {
+		outcome := "succeeded"
+		if !dec.Allowed {
+			outcome = "denied"
+		}
+		if tx, err := s.db.Begin(); err == nil {
+			_ = appendAuditTx(tx, tenantID, requestID, subject.UserID, "web_tools", "web_tool."+outcome, BuiltinWebToolsPluginKey, "1.0.0", outcome, "tool="+toolName+" reason="+dec.Reason, time.Now().UTC().UnixMilli())
+			_ = tx.Commit()
+		}
+		return dec
+	}
 	cfg, _ := s.GetWebToolsConfig(tenantID)
 	if toolName == ToolWebSearch && !cfg.SearchEnabled {
-		return AccessDecision{Allowed: false, Reason: "web_search_disabled_by_tenant", PluginKey: BuiltinWebToolsPluginKey, Action: ActionUse, ToolName: toolName}
+		return auditDecision(AccessDecision{Allowed: false, Reason: "web_search_disabled_by_tenant", PluginKey: BuiltinWebToolsPluginKey, Action: ActionUse, ToolName: toolName})
 	}
 	if toolName == ToolWebFetch && !cfg.FetchEnabled {
-		return AccessDecision{Allowed: false, Reason: "web_fetch_disabled_by_tenant", PluginKey: BuiltinWebToolsPluginKey, Action: ActionUse, ToolName: toolName}
+		return auditDecision(AccessDecision{Allowed: false, Reason: "web_fetch_disabled_by_tenant", PluginKey: BuiltinWebToolsPluginKey, Action: ActionUse, ToolName: toolName})
 	}
 	dec := s.EvaluateSubjectAccess(tenantID, BuiltinWebToolsPluginKey, ActionUse, toolName, subject)
 	if !dec.Allowed {
-		return dec
+		return auditDecision(dec)
 	}
 	if toolName == ToolWebFetch && strings.TrimSpace(targetURL) != "" {
 		parsed, err := url.Parse(strings.TrimSpace(targetURL))
 		if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Hostname() == "" {
-			return AccessDecision{Allowed: false, Reason: "invalid_target_url", PluginKey: BuiltinWebToolsPluginKey, Action: ActionUse, ToolName: toolName}
+			return auditDecision(AccessDecision{Allowed: false, Reason: "invalid_target_url", PluginKey: BuiltinWebToolsPluginKey, Action: ActionUse, ToolName: toolName})
 		}
 		host := strings.ToLower(parsed.Hostname())
 		for _, blocked := range cfg.BlockedDomains {
 			if b := strings.ToLower(strings.TrimSpace(blocked)); b != "" && (host == b || strings.HasSuffix(host, "."+b)) {
-				return AccessDecision{Allowed: false, Reason: "target_domain_blocked", PluginKey: BuiltinWebToolsPluginKey, Action: ActionUse, ToolName: toolName}
+				return auditDecision(AccessDecision{Allowed: false, Reason: "target_domain_blocked", PluginKey: BuiltinWebToolsPluginKey, Action: ActionUse, ToolName: toolName})
 			}
 		}
 		if len(cfg.AllowedDomains) > 0 {
@@ -229,17 +245,91 @@ func (s *Store) EvaluateWebToolCall(tenantID, requestID string, subject SubjectC
 				}
 			}
 			if !matched {
-				return AccessDecision{Allowed: false, Reason: "target_domain_not_in_allowlist", PluginKey: BuiltinWebToolsPluginKey, Action: ActionUse, ToolName: toolName}
+				return auditDecision(AccessDecision{Allowed: false, Reason: "target_domain_not_in_allowlist", PluginKey: BuiltinWebToolsPluginKey, Action: ActionUse, ToolName: toolName})
 			}
 		}
 	}
-	// Audit every web tool invocation decision
-	tx, err := s.db.Begin()
-	if err == nil {
-		_ = appendAuditTx(tx, tenantID, requestID, subject.UserID, "web_tools", "web_tool.evaluated", BuiltinWebToolsPluginKey, "1.0.0", "succeeded", "tool="+toolName, time.Now().UTC().UnixMilli())
-		_ = tx.Commit()
+	return auditDecision(dec)
+}
+
+type WebToolExecutionResult struct {
+	Tool       string   `json:"tool"`
+	Target     string   `json:"target"`
+	StatusCode int      `json:"status_code,omitempty"`
+	Title      string   `json:"title,omitempty"`
+	Excerpt    string   `json:"excerpt,omitempty"`
+	Sources    []string `json:"sources"`
+}
+
+var htmlTitleRe = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+var htmlTagRe = regexp.MustCompile(`(?is)<[^>]+>`)
+
+// ExecuteManagedWebTool executes W01 web_search or web_fetch ONLY after authorization, domain policy, and audit checks pass.
+func (s *Store) ExecuteManagedWebTool(ctx context.Context, tenantID, requestID string, subject SubjectContext, toolName, queryOrURL string, httpClient *http.Client) (WebToolExecutionResult, error) {
+	dec := s.EvaluateWebToolCall(tenantID, requestID, subject, toolName, queryOrURL)
+	if !dec.Allowed {
+		return WebToolExecutionResult{}, fmt.Errorf("%w: %s", ErrForbidden, dec.Reason)
 	}
-	return dec
+	client := httpClient
+	if client == nil {
+		client = &http.Client{Timeout: 8 * time.Second}
+	}
+	switch toolName {
+	case ToolWebFetch:
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(queryOrURL), nil)
+		if err != nil {
+			return WebToolExecutionResult{}, err
+		}
+		req.Header.Set("User-Agent", "Praxis-Managed-WebFetch/1.0")
+		resp, err := client.Do(req)
+		if err != nil {
+			return WebToolExecutionResult{}, err
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
+		text := string(raw)
+		title := ""
+		if m := htmlTitleRe.FindStringSubmatch(text); len(m) > 1 {
+			title = strings.TrimSpace(m[1])
+		}
+		plain := strings.TrimSpace(htmlTagRe.ReplaceAllString(text, " "))
+		if len(plain) > 1000 {
+			plain = plain[:1000]
+		}
+		return WebToolExecutionResult{
+			Tool: ToolWebFetch, Target: queryOrURL, StatusCode: resp.StatusCode,
+			Title: title, Excerpt: plain, Sources: []string{queryOrURL},
+		}, nil
+	case ToolWebSearch:
+		searchEndpoint := strings.TrimSpace(os.Getenv("PRAXIS_WEB_SEARCH_URL"))
+		if searchEndpoint == "" {
+			return WebToolExecutionResult{}, errors.New("managed web_search provider (PRAXIS_WEB_SEARCH_URL) is not configured")
+		}
+		u := strings.TrimRight(searchEndpoint, "/") + "?q=" + url.QueryEscape(strings.TrimSpace(queryOrURL))
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return WebToolExecutionResult{}, err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return WebToolExecutionResult{}, err
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return WebToolExecutionResult{}, fmt.Errorf("web_search provider returned HTTP %d", resp.StatusCode)
+		}
+		excerpt := strings.TrimSpace(string(raw))
+		if len(excerpt) > 1000 {
+			excerpt = excerpt[:1000]
+		}
+		return WebToolExecutionResult{
+			Tool: ToolWebSearch, Target: queryOrURL, StatusCode: resp.StatusCode,
+			Excerpt: excerpt, Sources: []string{u},
+		}, nil
+	default:
+		return WebToolExecutionResult{}, fmt.Errorf("unsupported web tool: %s", toolName)
+	}
 }
 
 // --- I02: Bidirectional Authorization Lookup ---
@@ -315,9 +405,42 @@ func (s *Store) CheckTenantReadiness(tenantID string) TenantInitResult {
 	items := []TenantReadinessItem{
 		{Component: "plugins_catalog", Ready: catCount > 0, Detail: fmt.Sprintf("%d catalog entries", catCount)},
 		{Component: "approval_workflows", Ready: wfCount >= 2, Detail: fmt.Sprintf("%d published workflow definitions", wfCount)},
-		{Component: "web_tools", Ready: webCount > 0, Detail: map[bool]string{true: "configured", false: "using default config (configure secret ref for production)"}[webCount > 0]},
+		{Component: "web_tools", Ready: webCount > 0, Detail: map[bool]string{true: "configured", false: "not configured"}[webCount > 0]},
 	}
 	allReady := catCount > 0 && wfCount >= 2
+
+	probeDeps := []struct {
+		component string
+		envKey    string
+	}{
+		{"identity_service", "PRAXIS_IDENTITY_URL"},
+		{"model_gateway", "PRAXIS_LLM_GATEWAY_URL"},
+		{"usage_ledger", "PRAXIS_LLM_USAGE_URL"},
+		{"knowledge_service", "PRAXIS_KNOWLEDGE_URL"},
+	}
+	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	for _, dep := range probeDeps {
+		endpoint := strings.TrimRight(strings.TrimSpace(os.Getenv(dep.envKey)), "/")
+		if endpoint == "" {
+			continue
+		}
+		resp, err := client.Get(endpoint + "/ready")
+		ok := err == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		detail := "reachable"
+		if !ok {
+			allReady = false
+			if err != nil {
+				detail = "unreachable: " + err.Error()
+			} else {
+				detail = fmt.Sprintf("unhealthy HTTP %d", resp.StatusCode)
+			}
+		}
+		items = append(items, TenantReadinessItem{Component: dep.component, Ready: ok, Detail: detail})
+	}
+
 	return TenantInitResult{
 		TenantID: tenantID,
 		Ready:    allReady,

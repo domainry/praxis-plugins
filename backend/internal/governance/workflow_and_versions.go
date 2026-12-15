@@ -25,11 +25,12 @@ const (
 )
 
 type WorkflowNode struct {
-	ID       string   `json:"id"`
-	Kind     string   `json:"kind"` // static_scan | ai_analysis | admin_approval | publish
-	Label    string   `json:"label"`
-	Required bool     `json:"required"`
-	Roles    []string `json:"roles,omitempty"`
+	ID        string   `json:"id"`
+	Kind      string   `json:"kind"` // static_scan | ai_analysis | admin_approval | publish
+	Label     string   `json:"label"`
+	Required  bool     `json:"required"`
+	Roles     []string `json:"roles,omitempty"`
+	Approvers []string `json:"approvers,omitempty"`
 }
 
 type WorkflowDefinition struct {
@@ -531,6 +532,33 @@ func (s *Store) ReviewPackageVersion(tenantID, actor, actorService, requestID, v
 	}
 	if ver.UploadedBy == actor && actor != "" {
 		return PluginVersion{}, errors.New("uploader self-approval is forbidden")
+	}
+	// F01: Enforce designated approvers from the pinned workflow definition version (if configured)
+	if ver.WorkflowInstID != "" {
+		var defID string
+		var defVer int
+		if err := tx.QueryRow(`SELECT definition_id, definition_version FROM workflow_instances WHERE id = ? AND tenant_id = ?`, ver.WorkflowInstID, tenantID).Scan(&defID, &defVer); err == nil && defID != "" {
+			var nodesJSON string
+			if err := tx.QueryRow(`SELECT nodes_json FROM workflow_definitions WHERE id = ? AND tenant_id = ? AND version = ?`, defID, tenantID, defVer).Scan(&nodesJSON); err == nil {
+				var nodes []WorkflowNode
+				if json.Unmarshal([]byte(nodesJSON), &nodes) == nil {
+					for _, node := range nodes {
+						if node.Kind == "admin_approval" && len(node.Approvers) > 0 {
+							designated := false
+							for _, a := range node.Approvers {
+								if strings.TrimSpace(a) == actor {
+									designated = true
+									break
+								}
+							}
+							if !designated {
+								return PluginVersion{}, fmt.Errorf("%w: actor %q is not designated in workflow definition v%d", ErrForbidden, actor, defVer)
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 	now := time.Now().UTC().UnixMilli()
 

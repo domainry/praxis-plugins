@@ -521,6 +521,31 @@ func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
 		dec := store.EvaluateWebToolCall(caller.TenantID, requestIDFromRequest(r), caller.SubjectContext(), body.ToolName, body.TargetURL)
 		writeJSON(w, http.StatusOK, dec)
 	}))
+	mux.HandleFunc("POST /v1/web-tools/execute", requireAuth(CapCatalogRead)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		var body struct {
+			ToolName  string `json:"tool_name"`
+			TargetURL string `json:"target_url,omitempty"`
+			Query     string `json:"query,omitempty"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+			return
+		}
+		target := body.TargetURL
+		if body.ToolName == ToolWebSearch {
+			target = body.Query
+		}
+		res, err := store.ExecuteManagedWebTool(r.Context(), caller.TenantID, requestIDFromRequest(r), caller.SubjectContext(), body.ToolName, target, nil)
+		if err != nil {
+			status := http.StatusBadGateway
+			if errors.Is(err, ErrForbidden) {
+				status = http.StatusForbidden
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
 
 	// I02: Bidirectional authorization lookup by resource
 	mux.HandleFunc("GET /api/plugins-management/v1/authorization/by-resource/{plugin_key}", requireAuth(CapPolicyManage, CapRequestReview)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {

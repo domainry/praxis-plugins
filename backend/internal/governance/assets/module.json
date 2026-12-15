@@ -5,8 +5,8 @@
   "version": "0.2.0",
   "shell_contract_version": "praxis-console-shell-v1",
   "frontend_entry": "/praxis/modules/praxis-plugins/0.2.0/praxis-plugins-module.v0.2.0.js",
-  "content_digest_sha256": "404d1c917f5396d97d0ab59c1dcb42be3f654acc74989c49e4d2f8895ef1deb6",
-  "integrity": "sha256-QE0ckX9Tltl9CrWcHctCvj9lSsx0mJxJ5NL4iV7x3rY=",
+  "content_digest_sha256": "dafb2a34ae1f3a7d314283f99b61c97d15fd6b7e54f9bfd061e32be93a8d9aaa",
+  "integrity": "sha256-2vsqNK4fOn0xQoP5m2HJfRX9a35U+b/QYeMr6TqNmqo=",
   "routes": [
     {
       "path": "/plugins",

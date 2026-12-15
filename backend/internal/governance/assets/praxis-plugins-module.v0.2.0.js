@@ -592,9 +592,15 @@ export function mountPraxisPluginsModule(container, host) {
                     const tools = raw.split(",").map((s) => s.trim()).filter(Boolean);
                     try {
                       errorMsg = "";
+                      const existingCat = (catalog || []).find((c) => c.plugin_key === req.plugin_key);
                       await apiRequest(host, `/api/plugins-management/v1/requests/${encodeURIComponent(req.id)}/review`, {
                         method: "POST",
-                        body: JSON.stringify({ decision: "approved", review_note: "approved via console", allowed_tools: tools }),
+                        body: JSON.stringify({
+                          decision: "approved",
+                          review_note: "approved via console",
+                          allowed_tools: tools,
+                          expected_catalog_revision: existingCat ? Number(existingCat.revision || 0) : 0,
+                        }),
                       });
                       void render();
                     } catch (e) { errorMsg = e.message; void render(); }
