@@ -2,8 +2,10 @@ package governance
 
 import (
 	"embed"
+	"encoding/csv"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"net/http"
 	"strconv"
@@ -333,6 +335,151 @@ func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
 			curSize = total
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total, "page": page, "page_size": curSize})
+	}))
+
+	// P02/P03/P04/P05: Enterprise Package Upload, Security Analysis, Mandatory Admin Approval & Revoke
+	mux.HandleFunc("POST /api/plugins-management/v1/packages/upload", requireAuth(CapCatalogPublish)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		kind := strings.TrimSpace(r.URL.Query().Get("kind"))
+		if kind == "" {
+			kind = KindSkill
+		}
+		updatePolicy := strings.TrimSpace(r.URL.Query().Get("update_policy"))
+		rawZip, err := io.ReadAll(io.LimitReader(r.Body, MaxZipBytes+1))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "read body failed"})
+			return
+		}
+		ver, err := store.UploadPackageVersion(r.Context(), caller.TenantID, caller.UserID, caller.ActorService, requestIDFromRequest(r), kind, rawZip, updatePolicy)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, ver)
+	}))
+
+	mux.HandleFunc("POST /api/plugins-management/v1/packages/{version_id}/analyze", requireAuth(CapCatalogPublish, CapRequestReview)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		ver, err := store.AnalyzePackageVersion(r.Context(), caller.TenantID, caller.UserID, requestIDFromRequest(r), r.PathValue("version_id"), nil, DefaultStaticSecurityAnalyzer{})
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, ver)
+	}))
+
+	mux.HandleFunc("POST /api/plugins-management/v1/packages/{version_id}/review", requireAuth(CapRequestReview)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		var body struct {
+			Decision   string `json:"decision"`
+			ReviewNote string `json:"review_note"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+			return
+		}
+		ver, err := store.ReviewPackageVersion(caller.TenantID, caller.UserID, caller.ActorService, requestIDFromRequest(r), r.PathValue("version_id"), body.Decision, body.ReviewNote)
+		if err != nil {
+			if errors.Is(err, ErrConflict) {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, ver)
+	}))
+
+	mux.HandleFunc("POST /api/plugins-management/v1/packages/{plugin_key}/revoke", requireAuth(CapCatalogPublish, CapPolicyManage)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		var body struct {
+			Reason string `json:"reason"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if err := store.RevokePluginPackage(caller.TenantID, caller.UserID, caller.ActorService, requestIDFromRequest(r), r.PathValue("plugin_key"), body.Reason); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"revoked": r.PathValue("plugin_key")})
+	}))
+
+	// F01/F02: Versioned Workflows & Instances
+	mux.HandleFunc("POST /api/plugins-management/v1/workflows/definitions", requireAuth(CapPolicyManage)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		var def WorkflowDefinition
+		if err := json.NewDecoder(r.Body).Decode(&def); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+			return
+		}
+		saved, err := store.SaveWorkflowDraft(caller.TenantID, caller.UserID, requestIDFromRequest(r), def)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, saved)
+	}))
+
+	mux.HandleFunc("POST /api/plugins-management/v1/workflows/definitions/{id}/publish", requireAuth(CapPolicyManage)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		pub, err := store.PublishWorkflowDefinition(caller.TenantID, caller.UserID, requestIDFromRequest(r), r.PathValue("id"))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, pub)
+	}))
+
+	mux.HandleFunc("GET /api/plugins-management/v1/workflows/instances/{id}", requireAuth(CapCatalogRead, CapRequestReview, CapPolicyManage)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		inst, err := store.GetWorkflowInstance(caller.TenantID, r.PathValue("id"))
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+			return
+		}
+		if !caller.HasAnyCapability(CapRequestReview, CapPolicyManage) && inst.SubmittedBy != caller.UserID {
+			writeAuthError(w, ErrForbidden)
+			return
+		}
+		writeJSON(w, http.StatusOK, inst)
+	}))
+
+	// H02: Audit Export with separate export capability
+	mux.HandleFunc("GET /api/plugins-management/v1/audit/export", requireAuth(CapAuditExport)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		q := r.URL.Query()
+		items, _, err := store.ListAuditPaged(caller.TenantID, AuditFilter{
+			Actor:     strings.TrimSpace(q.Get("actor")),
+			TargetKey: strings.TrimSpace(q.Get("target_key")),
+			RequestID: strings.TrimSpace(q.Get("request_id")),
+			Action:    strings.TrimSpace(q.Get("action")),
+		}, 1, 5000)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		cw := csv.NewWriter(w)
+		_ = cw.Write([]string{"id", "tenant_id", "request_id", "actor", "actor_service", "action", "target_key", "target_version", "outcome", "detail", "created_at_ms"})
+		for _, ev := range items {
+			_ = cw.Write([]string{ev.ID, ev.TenantID, ev.RequestID, ev.Actor, ev.ActorService, ev.Action, ev.TargetKey, ev.TargetVersion, ev.Outcome, ev.Detail, strconv.FormatInt(ev.CreatedAt, 10)})
+		}
+		cw.Flush()
+	}))
+
+	// P05: Employee Package Distribution & Verified Download
+	mux.HandleFunc("GET /v1/distribution/packages", requireAuth(CapCatalogRead)(func(w http.ResponseWriter, _ *http.Request, caller CallerIdentity) {
+		items := store.ListEmployeePackages(caller.TenantID, caller.SubjectContext())
+		writeJSON(w, http.StatusOK, map[string]any{"tenant_id": caller.TenantID, "items": items, "total": len(items)})
+	}))
+
+	mux.HandleFunc("GET /v1/distribution/packages/{plugin_key}/download", requireAuth(CapCatalogRead)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		data, meta, err := store.DownloadEmployeePackage(caller.TenantID, r.PathValue("plugin_key"), caller.SubjectContext())
+		if err != nil {
+			if errors.Is(err, ErrForbidden) {
+				writeAuthError(w, ErrForbidden)
+				return
+			}
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+			return
+		}
+		w.Header().Set("Content-Type", "application/zip")
+		w.Header().Set("X-Praxis-Package-SHA256", meta.PackageSHA256)
+		w.Header().Set("X-Praxis-Package-Signature", meta.Signature)
+		w.Header().Set("X-Praxis-Package-Version", meta.Version)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
 	}))
 
 	// Runtime Policy Enforcement APIs consumed by praxis-recorder / praxis-client / praxis-code
