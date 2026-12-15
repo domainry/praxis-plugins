@@ -1,0 +1,98 @@
+{
+  "schema": "praxis-console-source-module-v1",
+  "module_key": "praxis-plugins",
+  "owner_service": "praxis-plugins",
+  "version": "0.1.0",
+  "shell_contract_version": "praxis-console-shell-v1",
+  "frontend_entry": "/praxis/modules/praxis-plugins/0.1.0/praxis-plugins-module.v0.1.0.js",
+  "content_digest_sha256": "7e2fdef75eb9cb5e385cfcd7e105841580f8ff3a58a70318b17b172c7d5a7566",
+  "integrity": "sha256-fi/e9165y144XPzX4QWEFYD4/zpYpwMYsXsXLH1adWY=",
+  "routes": [
+    {
+      "path": "/plugins/catalog",
+      "export": "mountPraxisPluginsCatalogModule",
+      "required_capabilities": [
+        "identity.roles.search"
+      ]
+    },
+    {
+      "path": "/plugins/approvals",
+      "export": "mountPraxisPluginsApprovalsModule",
+      "required_capabilities": [
+        "identity.roles.search"
+      ]
+    },
+    {
+      "path": "/plugins/policies",
+      "export": "mountPraxisPluginsPolicyModule",
+      "required_capabilities": [
+        "identity.roles.search"
+      ]
+    }
+  ],
+  "navigation": [
+    {
+      "group": "security",
+      "key": "plugins-catalog",
+      "route": "/plugins/catalog",
+      "icon": "boxes",
+      "labels": {
+        "en-US": "Skills and MCP Allowlist",
+        "zh-CN": "Skill 与 MCP 白名单",
+        "ja-JP": "Skill・MCP 許可リスト"
+      },
+      "required_capabilities": [
+        "identity.roles.search"
+      ]
+    },
+    {
+      "group": "security",
+      "key": "plugins-approvals",
+      "route": "/plugins/approvals",
+      "icon": "shield-check",
+      "labels": {
+        "en-US": "Skills and MCP Approvals",
+        "zh-CN": "Skill 与 MCP 审批",
+        "ja-JP": "Skill・MCP 承認"
+      },
+      "required_capabilities": [
+        "identity.roles.search"
+      ]
+    },
+    {
+      "group": "security",
+      "key": "plugins-policies",
+      "route": "/plugins/policies",
+      "icon": "lock-keyhole",
+      "labels": {
+        "en-US": "Skills and MCP Policies",
+        "zh-CN": "Skill 与 MCP 策略",
+        "ja-JP": "Skill・MCP ポリシー"
+      },
+      "required_capabilities": [
+        "identity.roles.search"
+      ]
+    }
+  ],
+  "api_bindings": [
+    {
+      "audience": "praxis-plugins",
+      "path_prefixes": [
+        "/api/plugins-management/v1/"
+      ],
+      "methods": [
+        "GET",
+        "POST",
+        "PUT",
+        "DELETE"
+      ],
+      "browser_session_path": "/api/plugins/v1/auth"
+    }
+  ],
+  "locales": [
+    "en-US",
+    "zh-CN",
+    "ja-JP"
+  ],
+  "minimum_console_version": "0.1.0"
+}
