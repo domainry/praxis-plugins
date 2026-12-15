@@ -1,4 +1,4 @@
-// Praxis Plugins Enterprise Governance — Unified Console Source Module (v0.2.1)
+// Praxis Plugins Enterprise Governance — Unified Console Source Module (v0.2.2)
 // Single entry: Security & Governance -> Plugin Management (/plugins)
 // Uses host.request({ audience: "praxis-plugins", ... }) for trusted authenticated requests (A01).
 
@@ -254,6 +254,8 @@ export function mountPraxisPluginsModule(container, host) {
   let selectedPlugin = null;
   let showPolicy = false;
   let showPreview = false;
+  let showQuickImport = false;
+  let quickImportText = "";
   let errorMsg = "";
 
   async function render() {
@@ -271,12 +273,17 @@ export function mountPraxisPluginsModule(container, host) {
       el("div", { style: { display: "flex", gap: "8px" } },
         el("button", {
           type: "button",
-          onClick: () => { showPreview = !showPreview; showPolicy = false; void render(); },
+          onClick: () => { showQuickImport = !showQuickImport; showPreview = false; showPolicy = false; void render(); },
+          style: { padding: "8px 14px", borderRadius: "8px", border: "1px solid #cbd5e1", background: showQuickImport ? "#eff6ff" : "#fff", color: "#0f172a", fontSize: "13px", fontWeight: "500", cursor: "pointer" },
+        }, "快捷导入 MCP / Skill"),
+        el("button", {
+          type: "button",
+          onClick: () => { showPreview = !showPreview; showPolicy = false; showQuickImport = false; void render(); },
           style: { padding: "8px 14px", borderRadius: "8px", border: "1px solid #cbd5e1", background: showPreview ? "#eff6ff" : "#fff", color: "#0f172a", fontSize: "13px", fontWeight: "500", cursor: "pointer" },
         }, t.previewBtn),
         el("button", {
           type: "button",
-          onClick: () => { showPolicy = !showPolicy; showPreview = false; void render(); },
+          onClick: () => { showPolicy = !showPolicy; showPreview = false; showQuickImport = false; void render(); },
           style: { padding: "8px 14px", borderRadius: "8px", border: "1px solid #2563eb", background: "#2563eb", color: "#fff", fontSize: "13px", fontWeight: "500", cursor: "pointer" },
         }, t.policyBtn),
       ),
@@ -288,6 +295,65 @@ export function mountPraxisPluginsModule(container, host) {
         role: "alert",
         style: { padding: "10px 14px", borderRadius: "8px", background: "#fef2f2", border: "1px solid #fecaca", color: "#b91c1c", fontSize: "13px" },
       }, errorMsg));
+    }
+
+    if (showQuickImport) {
+      const importPanel = el("section", { style: { background: "#fff", border: "1px solid #e2e8f0", borderRadius: "12px", padding: "16px", display: "flex", flexDirection: "column", gap: "10px" } },
+        el("strong", { style: { fontSize: "14px" } }, "快捷导入 MCP Server / Skill"),
+        el("small", { style: { color: "#64748b", fontSize: "12px" } }, "粘贴标准 mcpServers JSON 配置或 Git 仓库 URL，自动解析并注册到企业目录。"),
+        el("textarea", {
+          rows: 5,
+          value: quickImportText,
+          placeholder: '{"mcpServers": {"github": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"]}}}\n或直接粘贴 https://github.com/org/my-mcp-server',
+          onInput: (e) => { quickImportText = e.target.value; },
+          style: { width: "100%", padding: "10px", borderRadius: "8px", border: "1px solid #cbd5e1", fontFamily: "monospace", fontSize: "12.5px", boxSizing: "border-box" },
+        }),
+        el("div", { style: { display: "flex", gap: "8px" } },
+          el("button", {
+            type: "button",
+            onClick: async () => {
+              const raw = quickImportText.trim();
+              if (!raw) return;
+              try {
+                errorMsg = "";
+                const itemsToImport = [];
+                if (raw.startsWith("{")) {
+                  const parsed = JSON.parse(raw);
+                  const servers = parsed.mcpServers || parsed;
+                  for (const [k, cfg] of Object.entries(servers)) {
+                    const key = k.toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
+                    itemsToImport.push({ plugin_key: key, name: k, kind: "mcp", description: `Imported MCP: ${cfg?.command || cfg?.url || k}`, enabled: true, default_grant: false, source_url: cfg?.url || "" });
+                  }
+                } else {
+                  const clean = raw.replace(/\.git$/, "").replace(/\/+$/, "");
+                  const seg = clean.split("/").pop() || `plugin-${Date.now().toString(36)}`;
+                  const key = seg.toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
+                  itemsToImport.push({ plugin_key: key, name: seg, kind: "skill", description: `Imported from ${raw}`, enabled: true, default_grant: false, source_url: raw });
+                }
+                for (const item of itemsToImport) {
+                  await apiRequest(host, `/api/plugins-management/v1/catalog/${encodeURIComponent(item.plugin_key)}`, {
+                    method: "PUT",
+                    body: JSON.stringify(item),
+                  });
+                }
+                quickImportText = "";
+                showQuickImport = false;
+                void render();
+              } catch (e) {
+                errorMsg = `导入失败: ${e.message}`;
+                void render();
+              }
+            },
+            style: { padding: "7px 14px", borderRadius: "8px", border: "none", background: "#2563eb", color: "#fff", fontSize: "13px", fontWeight: "500", cursor: "pointer" },
+          }, "解析并导入"),
+          el("button", {
+            type: "button",
+            onClick: () => { showQuickImport = false; void render(); },
+            style: { padding: "7px 14px", borderRadius: "8px", border: "1px solid #cbd5e1", background: "#fff", color: "#334155", fontSize: "13px", cursor: "pointer" },
+          }, "取消"),
+        ),
+      );
+      root.append(importPanel);
     }
 
     // Inline Policy Panel
