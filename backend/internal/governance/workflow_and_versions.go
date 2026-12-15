@@ -533,13 +533,26 @@ func (s *Store) ReviewPackageVersion(tenantID, actor, actorService, requestID, v
 	if ver.UploadedBy == actor && actor != "" {
 		return PluginVersion{}, errors.New("uploader self-approval is forbidden")
 	}
-	// F01: Enforce designated approvers from the pinned workflow definition version (if configured)
+	// F01: Enforce designated approvers from BOTH definition-level approver_users_json AND node-level Approvers of the pinned workflow definition version!
 	if ver.WorkflowInstID != "" {
 		var defID string
 		var defVer int
 		if err := tx.QueryRow(`SELECT definition_id, definition_version FROM workflow_instances WHERE id = ? AND tenant_id = ?`, ver.WorkflowInstID, tenantID).Scan(&defID, &defVer); err == nil && defID != "" {
-			var nodesJSON string
-			if err := tx.QueryRow(`SELECT nodes_json FROM workflow_definitions WHERE id = ? AND tenant_id = ? AND version = ?`, defID, tenantID, defVer).Scan(&nodesJSON); err == nil {
+			var nodesJSON, approverUsersJSON, approverRolesJSON string
+			if err := tx.QueryRow(`SELECT nodes_json, approver_users_json, approver_roles_json FROM workflow_definitions WHERE id = ? AND tenant_id = ? AND version = ?`, defID, tenantID, defVer).Scan(&nodesJSON, &approverUsersJSON, &approverRolesJSON); err == nil {
+				defApproverUsers := unmarshalStringSlice(approverUsersJSON)
+				if len(defApproverUsers) > 0 {
+					designated := false
+					for _, a := range defApproverUsers {
+						if strings.TrimSpace(a) == actor {
+							designated = true
+							break
+						}
+					}
+					if !designated {
+						return PluginVersion{}, fmt.Errorf("%w: actor %q is not in workflow definition v%d approver_users", ErrForbidden, actor, defVer)
+					}
+				}
 				var nodes []WorkflowNode
 				if json.Unmarshal([]byte(nodesJSON), &nodes) == nil {
 					for _, node := range nodes {
@@ -591,12 +604,14 @@ func (s *Store) ReviewPackageVersion(tenantID, actor, actorService, requestID, v
 		return ver, nil
 	}
 
-	// Approval checks (P04): static scan passed, AI report complete, bound to exact package_sha256, real model request_id, and exact reviewed tool list!
+	// Approval checks (P04): static scan passed, AI report complete with real request_id, purpose, evidence, tokens, and exact reviewed tool list!
 	if ver.StaticReport == nil || !ver.StaticReport.Passed || ver.StaticReport.PackageSHA256 != ver.PackageSHA256 {
 		return PluginVersion{}, errors.New("cannot publish: static security scan did not pass for this package digest")
 	}
-	if ver.AIReport == nil || !ver.AIReport.Complete || ver.AIReport.PackageSHA256 != ver.PackageSHA256 || strings.TrimSpace(ver.AIReport.RequestID) == "" {
-		return PluginVersion{}, errors.New("cannot publish: AI security report is incomplete, missing model request_id, or does not match package digest")
+	if ver.AIReport == nil || !ver.AIReport.Complete || ver.AIReport.PackageSHA256 != ver.PackageSHA256 ||
+		strings.TrimSpace(ver.AIReport.RequestID) == "" || strings.TrimSpace(ver.AIReport.Purpose) == "" ||
+		len(ver.AIReport.EvidenceRefs) == 0 || ver.AIReport.InputTokens <= 0 || ver.AIReport.OutputTokens <= 0 {
+		return PluginVersion{}, errors.New("cannot publish: AI security report is incomplete, missing evidence/purpose/tokens, or does not match package digest")
 	}
 	if len(ver.Manifest.Tools) != len(ver.AIReport.ReadWriteScope) {
 		return PluginVersion{}, errors.New("cannot publish: manifest tools changed since AI security review")
@@ -644,8 +659,9 @@ func (s *Store) ReviewPackageVersion(tenantID, actor, actorService, requestID, v
 	if ver.WorkflowInstID != "" {
 		_, _ = tx.Exec(`UPDATE workflow_instances SET current_node = 'publish', status = 'approved', handled_by = ?, decision = 'approved', decision_note = ?, updated_at_ms = ? WHERE id = ?`,
 			actor, reviewNote, now, ver.WorkflowInstID)
-		_, _ = tx.Exec(`INSERT OR IGNORE INTO workflow_notifications (id, tenant_id, instance_id, event_type, recipient, status, attempts, last_sent_at_ms) VALUES (?, ?, ?, 'version.published', ?, 'sent', 1, ?)`,
-			newID("ntf"), tenantID, ver.WorkflowInstID, ver.UploadedBy, now)
+		// F02: Insert as 'pending' (attempts=0) — NEVER mark 'sent' before real outbound delivery receipt!
+		_, _ = tx.Exec(`INSERT OR IGNORE INTO workflow_notifications (id, tenant_id, instance_id, event_type, recipient, status, attempts, last_sent_at_ms) VALUES (?, ?, ?, 'version.published', ?, 'pending', 0, 0)`,
+			newID("ntf"), tenantID, ver.WorkflowInstID, ver.UploadedBy)
 	}
 	_ = appendAuditTx(tx, tenantID, requestID, actor, actorService, "package.published", ver.PluginKey, ver.Version, "succeeded", "sha256="+ver.PackageSHA256[:16], now)
 	if err := tx.Commit(); err != nil {

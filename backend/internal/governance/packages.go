@@ -282,18 +282,37 @@ func (a *GatewaySecurityAnalyzer) Analyze(ctx context.Context, tenantID string, 
 		actualModel = model
 	}
 
+	// P03: Strictly require complete analysis evidence, purpose, request_id, and real token usage — never mark partial output complete!
+	purpose := strings.TrimSpace(verdict.Purpose)
+	var cleanEvidence []string
+	for _, ev := range verdict.EvidenceRefs {
+		if trimmed := strings.TrimSpace(ev); trimmed != "" {
+			cleanEvidence = append(cleanEvidence, trimmed)
+		}
+	}
+	if reqID == "" || purpose == "" || len(cleanEvidence) == 0 || gwResp.Usage.PromptTokens <= 0 || gwResp.Usage.CompletionTokens <= 0 {
+		baseReport.RequestID = reqID
+		baseReport.Model = actualModel
+		baseReport.InputTokens = gwResp.Usage.PromptTokens
+		baseReport.OutputTokens = gwResp.Usage.CompletionTokens
+		baseReport.RiskLevel = risk
+		baseReport.Purpose = purpose
+		baseReport.EvidenceRefs = cleanEvidence
+		baseReport.DurationMs = time.Since(started).Milliseconds()
+		baseReport.Complete = false
+		baseReport.Error = "incomplete AI security report: requires non-empty request_id, purpose, evidence_refs, and token usage"
+		return baseReport, fmt.Errorf("%w: %s", ErrSecurityAnalyzerUnavailable, baseReport.Error)
+	}
+
 	baseReport.RequestID = reqID
 	baseReport.Model = actualModel
 	baseReport.DurationMs = time.Since(started).Milliseconds()
 	baseReport.InputTokens = gwResp.Usage.PromptTokens
 	baseReport.OutputTokens = gwResp.Usage.CompletionTokens
 	baseReport.RiskLevel = risk
-	baseReport.Purpose = strings.TrimSpace(verdict.Purpose)
-	if baseReport.Purpose == "" {
-		baseReport.Purpose = manifest.Description
-	}
+	baseReport.Purpose = purpose
 	baseReport.SensitiveData = verdict.SensitiveData
-	baseReport.EvidenceRefs = verdict.EvidenceRefs
+	baseReport.EvidenceRefs = cleanEvidence
 	baseReport.VersionDiff = strings.TrimSpace(verdict.VersionDiff)
 	baseReport.Complete = true
 	baseReport.Error = ""
