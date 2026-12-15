@@ -89,6 +89,9 @@ func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
 
 	mux := http.NewServeMux()
 
+	// A01: Console browser session exchange, refresh, callback, and logout proxy
+	NewBrowserAuthProxyFromEnv().Register(mux)
+
 	mux.HandleFunc("GET /live", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "service": "praxis-plugins"})
 	})
@@ -367,9 +370,13 @@ func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
 	}))
 
 	mux.HandleFunc("POST /api/plugins-management/v1/packages/{version_id}/analyze", requireAuth(CapCatalogPublish, CapRequestReview)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
-		ver, err := store.AnalyzePackageVersion(r.Context(), caller.TenantID, caller.UserID, requestIDFromRequest(r), r.PathValue("version_id"), nil, DefaultStaticSecurityAnalyzer{})
+		ver, err := store.AnalyzePackageVersion(r.Context(), caller.TenantID, caller.UserID, requestIDFromRequest(r), r.PathValue("version_id"), nil, NewGatewaySecurityAnalyzerFromEnv())
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			status := http.StatusBadRequest
+			if errors.Is(err, ErrSecurityAnalyzerUnavailable) {
+				status = http.StatusBadGateway
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error(), "version": ver})
 			return
 		}
 		writeJSON(w, http.StatusOK, ver)

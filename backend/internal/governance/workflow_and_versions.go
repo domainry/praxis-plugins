@@ -1,6 +1,7 @@
 package governance
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -9,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -404,7 +407,7 @@ func (s *Store) UploadPackageVersion(ctx context.Context, tenantID, actor, actor
 
 func (s *Store) AnalyzePackageVersion(ctx context.Context, tenantID, actor, requestID, versionID string, rawZip []byte, analyzer SecurityAnalyzer) (PluginVersion, error) {
 	if analyzer == nil {
-		analyzer = DefaultStaticSecurityAnalyzer{}
+		analyzer = NewGatewaySecurityAnalyzerFromEnv()
 	}
 	ver, err := s.GetPackageVersion(tenantID, versionID)
 	if err != nil {
@@ -491,6 +494,9 @@ func (s *Store) AnalyzePackageVersion(ctx context.Context, tenantID, actor, requ
 	ver.AIReport = &aiReport
 	ver.UpdatedAt = now
 	ver.Revision++
+	if aiErr != nil {
+		return ver, aiErr
+	}
 	return ver, nil
 }
 
@@ -542,8 +548,8 @@ func (s *Store) ReviewPackageVersion(tenantID, actor, actorService, requestID, v
 		if ver.WorkflowInstID != "" {
 			_, _ = tx.Exec(`UPDATE workflow_instances SET status = 'rejected', handled_by = ?, decision = 'rejected', decision_note = ?, updated_at_ms = ? WHERE id = ?`,
 				actor, reviewNote, now, ver.WorkflowInstID)
-			_, _ = tx.Exec(`INSERT OR IGNORE INTO workflow_notifications (id, tenant_id, instance_id, event_type, recipient, status, attempts, last_sent_at_ms) VALUES (?, ?, ?, 'version.rejected', ?, 'sent', 1, ?)`,
-				newID("ntf"), tenantID, ver.WorkflowInstID, ver.UploadedBy, now)
+			_, _ = tx.Exec(`INSERT OR IGNORE INTO workflow_notifications (id, tenant_id, instance_id, event_type, recipient, status, attempts, last_sent_at_ms) VALUES (?, ?, ?, 'version.rejected', ?, 'pending', 0, 0)`,
+				newID("ntf"), tenantID, ver.WorkflowInstID, ver.UploadedBy)
 		}
 		_ = appendAuditTx(tx, tenantID, requestID, actor, actorService, "package.rejected", ver.PluginKey, ver.Version, "succeeded", "version rejected", now)
 		if err := tx.Commit(); err != nil {
@@ -557,12 +563,20 @@ func (s *Store) ReviewPackageVersion(tenantID, actor, actorService, requestID, v
 		return ver, nil
 	}
 
-	// Approval checks (P04): static scan passed, AI report complete AND bound to exact package_sha256!
+	// Approval checks (P04): static scan passed, AI report complete, bound to exact package_sha256, real model request_id, and exact reviewed tool list!
 	if ver.StaticReport == nil || !ver.StaticReport.Passed || ver.StaticReport.PackageSHA256 != ver.PackageSHA256 {
 		return PluginVersion{}, errors.New("cannot publish: static security scan did not pass for this package digest")
 	}
-	if ver.AIReport == nil || !ver.AIReport.Complete || ver.AIReport.PackageSHA256 != ver.PackageSHA256 {
-		return PluginVersion{}, errors.New("cannot publish: AI security report is incomplete or does not match package digest")
+	if ver.AIReport == nil || !ver.AIReport.Complete || ver.AIReport.PackageSHA256 != ver.PackageSHA256 || strings.TrimSpace(ver.AIReport.RequestID) == "" {
+		return PluginVersion{}, errors.New("cannot publish: AI security report is incomplete, missing model request_id, or does not match package digest")
+	}
+	if len(ver.Manifest.Tools) != len(ver.AIReport.ReadWriteScope) {
+		return PluginVersion{}, errors.New("cannot publish: manifest tools changed since AI security review")
+	}
+	for i := range ver.Manifest.Tools {
+		if ver.Manifest.Tools[i] != ver.AIReport.ReadWriteScope[i] {
+			return PluginVersion{}, errors.New("cannot publish: manifest tools do not match reviewed scope")
+		}
 	}
 
 	res, err := tx.Exec(`
@@ -725,14 +739,129 @@ func (s *Store) GetWorkflowInstance(tenantID, instanceID string) (WorkflowInstan
 	return inst, err
 }
 
-func (s *Store) RetryWorkflowNotification(tenantID, actor, requestID, instanceID, eventType, recipient string) (WorkflowNotification, error) {
+var ErrNotificationChannelUnconfigured = errors.New("notification delivery webhook is not configured")
+
+// NotificationPayload represents the outbound workflow notification sent to an external delivery service (F02).
+type NotificationPayload struct {
+	TenantID   string `json:"tenant_id"`
+	InstanceID string `json:"instance_id"`
+	EventType  string `json:"event_type"`
+	Recipient  string `json:"recipient"`
+	Attempt    int    `json:"attempt"`
+}
+
+// NotificationDeliverer abstracts real outbound delivery of workflow notifications (F02).
+type NotificationDeliverer interface {
+	Deliver(ctx context.Context, payload NotificationPayload) (receiptID string, err error)
+}
+
+// HTTPNotificationDeliverer delivers notifications via an HTTP webhook endpoint (PRAXIS_NOTIFICATION_WEBHOOK_URL).
+type HTTPNotificationDeliverer struct {
+	WebhookURL string
+	Token      string
+	HTTPClient *http.Client
+}
+
+func NewHTTPNotificationDelivererFromEnv() *HTTPNotificationDeliverer {
+	return &HTTPNotificationDeliverer{
+		WebhookURL: strings.TrimSpace(os.Getenv("PRAXIS_NOTIFICATION_WEBHOOK_URL")),
+		Token:      strings.TrimSpace(os.Getenv("PRAXIS_NOTIFICATION_WEBHOOK_TOKEN")),
+		HTTPClient: &http.Client{Timeout: 5 * time.Second},
+	}
+}
+
+func (d *HTTPNotificationDeliverer) Deliver(ctx context.Context, payload NotificationPayload) (string, error) {
+	if d == nil || strings.TrimSpace(d.WebhookURL) == "" {
+		return "", ErrNotificationChannelUnconfigured
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.WebhookURL, bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if d.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+d.Token)
+	}
+	client := d.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("notification delivery failed: %w", err)
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("notification webhook returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+	receiptID := strings.TrimSpace(resp.Header.Get("X-Receipt-ID"))
+	if receiptID == "" {
+		var ack struct {
+			ReceiptID string `json:"receipt_id"`
+			ID        string `json:"id"`
+		}
+		if json.Unmarshal(respBody, &ack) == nil {
+			if ack.ReceiptID != "" {
+				receiptID = ack.ReceiptID
+			} else {
+				receiptID = ack.ID
+			}
+		}
+	}
+	if receiptID == "" {
+		receiptID = fmt.Sprintf("http-%d-%d", resp.StatusCode, time.Now().UTC().UnixNano())
+	}
+	return receiptID, nil
+}
+
+// RetryWorkflowNotification attempts a real outbound delivery through deliverer (or env webhook if nil).
+// On failure, status remains 'failed' and last_error preserves the real delivery error.
+func (s *Store) RetryWorkflowNotification(tenantID, actor, requestID, instanceID, eventType, recipient string, deliverer ...NotificationDeliverer) (WorkflowNotification, error) {
+	var d NotificationDeliverer
+	if len(deliverer) > 0 && deliverer[0] != nil {
+		d = deliverer[0]
+	} else {
+		d = NewHTTPNotificationDelivererFromEnv()
+	}
+
+	var prevAttempts int
+	_ = s.db.QueryRow(`SELECT attempts FROM workflow_notifications WHERE tenant_id = ? AND instance_id = ? AND event_type = ? AND recipient = ?`,
+		tenantID, instanceID, eventType, recipient).Scan(&prevAttempts)
+	attempt := prevAttempts + 1
+
+	receiptID, deliverErr := d.Deliver(context.Background(), NotificationPayload{
+		TenantID:   tenantID,
+		InstanceID: instanceID,
+		EventType:  eventType,
+		Recipient:  recipient,
+		Attempt:    attempt,
+	})
+
 	now := time.Now().UTC().UnixMilli()
+	status := "sent"
+	lastErr := ""
+	sentAt := now
+	if deliverErr != nil {
+		status = "failed"
+		lastErr = deliverErr.Error()
+		sentAt = 0
+	}
+
 	_, err := s.db.Exec(`
 		INSERT INTO workflow_notifications (id, tenant_id, instance_id, event_type, recipient, status, attempts, last_error, last_sent_at_ms)
-		VALUES (?, ?, ?, ?, ?, 'sent', 1, '', ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(tenant_id, instance_id, event_type, recipient) DO UPDATE SET
-			status = 'sent', attempts = workflow_notifications.attempts + 1, last_error = '', last_sent_at_ms = excluded.last_sent_at_ms
-	`, newID("ntf"), tenantID, instanceID, eventType, recipient, now)
+			status = excluded.status,
+			attempts = workflow_notifications.attempts + 1,
+			last_error = excluded.last_error,
+			last_sent_at_ms = CASE WHEN excluded.last_sent_at_ms > 0 THEN excluded.last_sent_at_ms ELSE workflow_notifications.last_sent_at_ms END
+	`, newID("ntf"), tenantID, instanceID, eventType, recipient, status, attempt, lastErr, sentAt)
 	if err != nil {
 		return WorkflowNotification{}, err
 	}
@@ -741,7 +870,17 @@ func (s *Store) RetryWorkflowNotification(tenantID, actor, requestID, instanceID
 		SELECT id, tenant_id, instance_id, event_type, recipient, status, attempts, last_error, last_sent_at_ms
 		FROM workflow_notifications WHERE tenant_id = ? AND instance_id = ? AND event_type = ? AND recipient = ?
 	`, tenantID, instanceID, eventType, recipient).Scan(&n.ID, &n.TenantID, &n.InstanceID, &n.EventType, &n.Recipient, &n.Status, &n.Attempts, &n.LastError, &n.LastSentAtMs)
-	return n, err
+	if err != nil {
+		return WorkflowNotification{}, err
+	}
+	if deliverErr != nil {
+		return n, deliverErr
+	}
+	if tx, txErr := s.db.Begin(); txErr == nil {
+		_ = appendAuditTx(tx, tenantID, requestID, actor, "", "workflow.notification.sent", instanceID, "", "succeeded", "receipt="+receiptID, now)
+		_ = tx.Commit()
+	}
+	return n, nil
 }
 
 func (s *Store) GetPackageVersion(tenantID, versionID string) (PluginVersion, error) {

@@ -227,7 +227,8 @@ func EvaluateAccess(
 		}
 	}
 
-	// Backward compatibility: if no explicit AuthRules exist for this plugin at all, check legacy entry.AllowedRoles
+	// Strict default-deny (A02): if no explicit active AuthRule matched, only allow if legacy AllowedRoles is explicitly non-empty AND matches.
+	// Empty rules + empty AllowedRoles MUST deny by default.
 	hasAnyRuleForPlugin := false
 	for _, r := range rules {
 		if r.PluginKey == entry.PluginKey && r.Status == "active" {
@@ -235,14 +236,7 @@ func EvaluateAccess(
 			break
 		}
 	}
-	if !hasAnyRuleForPlugin {
-		if len(entry.AllowedRoles) == 0 {
-			return AccessDecision{
-				Allowed: true, Reason: "approved_enterprise_default",
-				PluginKey: entry.PluginKey, Action: action, ToolName: toolName,
-				ActiveVersion: entry.ActiveVersion, EffectiveTools: entry.AllowedTools,
-			}
-		}
+	if !hasAnyRuleForPlugin && len(entry.AllowedRoles) > 0 {
 		for _, role := range subject.Roles {
 			if slices.Contains(entry.AllowedRoles, role) {
 				return AccessDecision{

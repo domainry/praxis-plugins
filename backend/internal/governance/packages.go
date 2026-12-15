@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"os"
 	"path"
 	"regexp"
 	"strings"
@@ -60,6 +62,7 @@ type StaticScanReport struct {
 }
 
 type AISecurityReport struct {
+	RequestID      string   `json:"request_id,omitempty"`
 	PackageSHA256  string   `json:"package_sha256"`
 	Model          string   `json:"model"`
 	TenantID       string   `json:"tenant_id"`
@@ -107,44 +110,194 @@ type SecurityAnalyzer interface {
 	Analyze(ctx context.Context, tenantID string, manifest PackageManifest, staticReport StaticScanReport, sanitizedSnippets map[string]string, previousVersion string) (AISecurityReport, error)
 }
 
-// DefaultStaticSecurityAnalyzer produces a deterministic, structured security report when no external LLM endpoint is wired.
-type DefaultStaticSecurityAnalyzer struct{}
+var ErrSecurityAnalyzerUnavailable = errors.New("managed LLM security analyzer is unavailable")
 
-func (DefaultStaticSecurityAnalyzer) Analyze(_ context.Context, tenantID string, manifest PackageManifest, staticReport StaticScanReport, snippets map[string]string, previousVersion string) (AISecurityReport, error) {
+// GatewaySecurityAnalyzer invokes the managed praxis-llm-gateway to perform real AI security analysis (P03).
+// It NEVER fabricates a completed report when the gateway is unconfigured, unreachable, or returns an error.
+type GatewaySecurityAnalyzer struct {
+	Endpoint   string
+	Model      string
+	Token      string
+	HTTPClient *http.Client
+}
+
+func NewGatewaySecurityAnalyzerFromEnv() *GatewaySecurityAnalyzer {
+	endpoint := strings.TrimRight(strings.TrimSpace(os.Getenv("PRAXIS_LLM_GATEWAY_URL")), "/")
+	model := strings.TrimSpace(os.Getenv("PRAXIS_SECURITY_ANALYZER_MODEL"))
+	if model == "" {
+		model = strings.TrimSpace(os.Getenv("PRAXIS_LLM_GATEWAY_MODEL"))
+	}
+	token := strings.TrimSpace(os.Getenv("PRAXIS_LLM_GATEWAY_TOKEN"))
+	return &GatewaySecurityAnalyzer{
+		Endpoint:   endpoint,
+		Model:      model,
+		Token:      token,
+		HTTPClient: &http.Client{Timeout: 30 * time.Second},
+	}
+}
+
+func (a *GatewaySecurityAnalyzer) Analyze(ctx context.Context, tenantID string, manifest PackageManifest, staticReport StaticScanReport, snippets map[string]string, previousVersion string) (AISecurityReport, error) {
 	started := time.Now()
-	risk := RiskLow
-	if staticReport.BlockingCount > 0 {
-		risk = "critical"
-	} else if len(staticReport.Findings) > 0 {
-		risk = RiskMedium
-	}
 	outbound := extractOutboundHosts(snippets)
-	evidence := make([]string, 0, len(staticReport.Findings))
-	for _, f := range staticReport.Findings {
-		evidence = append(evidence, fmt.Sprintf("%s:%s (%s)", f.File, f.Rule, f.Severity))
-	}
-	diffSummary := "initial version"
-	if previousVersion != "" {
-		diffSummary = fmt.Sprintf("upgrade from %s to %s (%d files)", previousVersion, manifest.Version, len(manifest.FileDigests))
-	}
-	return AISecurityReport{
+	baseReport := AISecurityReport{
 		PackageSHA256:  staticReport.PackageSHA256,
-		Model:          "praxis-managed-security-analyzer-v1",
 		TenantID:       tenantID,
-		DurationMs:     time.Since(started).Milliseconds(),
-		InputTokens:    int64(len(snippets) * 120),
-		OutputTokens:   180,
-		RiskLevel:      risk,
-		Purpose:        manifest.Description,
 		ReadWriteScope: manifest.Tools,
 		OutboundHosts:  outbound,
-		SensitiveData:  []string{},
-		EvidenceRefs:   evidence,
-		VersionDiff:    diffSummary,
 		UncoveredFiles: staticReport.UncoveredFiles,
-		Complete:       true,
+		Complete:       false,
 		AnalyzedAt:     time.Now().UTC().UnixMilli(),
-	}, nil
+	}
+	if a == nil || strings.TrimSpace(a.Endpoint) == "" {
+		baseReport.Error = "managed LLM gateway endpoint (PRAXIS_LLM_GATEWAY_URL) is not configured"
+		baseReport.DurationMs = time.Since(started).Milliseconds()
+		return baseReport, fmt.Errorf("%w: %s", ErrSecurityAnalyzerUnavailable, baseReport.Error)
+	}
+	model := strings.TrimSpace(a.Model)
+	if model == "" {
+		baseReport.Error = "managed LLM security analyzer model (PRAXIS_SECURITY_ANALYZER_MODEL) is not configured"
+		baseReport.DurationMs = time.Since(started).Milliseconds()
+		return baseReport, fmt.Errorf("%w: %s", ErrSecurityAnalyzerUnavailable, baseReport.Error)
+	}
+
+	promptObj := map[string]any{
+		"tenant_id":        tenantID,
+		"plugin_key":       manifest.PluginKey,
+		"version":          manifest.Version,
+		"previous_version": previousVersion,
+		"kind":             manifest.Kind,
+		"tools":            manifest.Tools,
+		"static_findings":  staticReport.Findings,
+		"outbound_hosts":   outbound,
+		"snippets":         snippets,
+	}
+	promptBytes, _ := json.Marshal(promptObj)
+	reqBody := map[string]any{
+		"model": model,
+		"messages": []map[string]string{
+			{
+				"role":    "system",
+				"content": `You are an enterprise plugin security auditor. Return ONLY a JSON object with keys: risk_level (low|medium|high|critical), purpose (string), sensitive_data (string[]), evidence_refs (string[]), version_diff (string).`,
+			},
+			{
+				"role":    "user",
+				"content": string(promptBytes),
+			},
+		},
+		"temperature": 0,
+	}
+	encoded, err := json.Marshal(reqBody)
+	if err != nil {
+		baseReport.Error = err.Error()
+		return baseReport, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(a.Endpoint, "/")+"/v1/chat/completions", bytes.NewReader(encoded))
+	if err != nil {
+		baseReport.Error = err.Error()
+		return baseReport, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json")
+	httpReq.Header.Set("X-Praxis-Tenant-ID", tenantID)
+	if a.Token != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+a.Token)
+	}
+
+	client := a.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		baseReport.Error = fmt.Sprintf("managed LLM gateway request failed: %v", err)
+		baseReport.DurationMs = time.Since(started).Milliseconds()
+		return baseReport, fmt.Errorf("%w: %v", ErrSecurityAnalyzerUnavailable, err)
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		baseReport.Error = fmt.Sprintf("read gateway response failed: %v", err)
+		baseReport.DurationMs = time.Since(started).Milliseconds()
+		return baseReport, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		baseReport.Error = fmt.Sprintf("managed LLM gateway returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+		baseReport.DurationMs = time.Since(started).Milliseconds()
+		return baseReport, fmt.Errorf("%w: HTTP %d", ErrSecurityAnalyzerUnavailable, resp.StatusCode)
+	}
+
+	var gwResp struct {
+		ID      string `json:"id"`
+		Model   string `json:"model"`
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+		Usage struct {
+			PromptTokens     int64 `json:"prompt_tokens"`
+			CompletionTokens int64 `json:"completion_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(respBytes, &gwResp); err != nil || len(gwResp.Choices) == 0 {
+		baseReport.Error = "invalid managed LLM gateway response format"
+		baseReport.DurationMs = time.Since(started).Milliseconds()
+		return baseReport, fmt.Errorf("%w: %s", ErrSecurityAnalyzerUnavailable, baseReport.Error)
+	}
+
+	var verdict struct {
+		RiskLevel     string   `json:"risk_level"`
+		Purpose       string   `json:"purpose"`
+		SensitiveData []string `json:"sensitive_data"`
+		EvidenceRefs  []string `json:"evidence_refs"`
+		VersionDiff   string   `json:"version_diff"`
+	}
+	content := strings.TrimSpace(gwResp.Choices[0].Message.Content)
+	content = strings.TrimPrefix(content, "```json")
+	content = strings.TrimPrefix(content, "```")
+	content = strings.TrimSuffix(content, "```")
+	content = strings.TrimSpace(content)
+	if err := json.Unmarshal([]byte(content), &verdict); err != nil {
+		baseReport.Error = fmt.Sprintf("failed to parse structured AI verdict JSON: %v", err)
+		baseReport.DurationMs = time.Since(started).Milliseconds()
+		return baseReport, fmt.Errorf("%w: %v", ErrSecurityAnalyzerUnavailable, err)
+	}
+	risk := strings.ToLower(strings.TrimSpace(verdict.RiskLevel))
+	if risk != RiskLow && risk != RiskMedium && risk != RiskHigh && risk != "critical" {
+		baseReport.Error = fmt.Sprintf("invalid risk_level from model: %q", verdict.RiskLevel)
+		baseReport.DurationMs = time.Since(started).Milliseconds()
+		return baseReport, fmt.Errorf("%w: %s", ErrSecurityAnalyzerUnavailable, baseReport.Error)
+	}
+	if staticReport.BlockingCount > 0 {
+		risk = "critical"
+	}
+
+	reqID := strings.TrimSpace(gwResp.ID)
+	if reqID == "" {
+		reqID = strings.TrimSpace(resp.Header.Get("X-Request-ID"))
+	}
+	actualModel := strings.TrimSpace(gwResp.Model)
+	if actualModel == "" {
+		actualModel = model
+	}
+
+	baseReport.RequestID = reqID
+	baseReport.Model = actualModel
+	baseReport.DurationMs = time.Since(started).Milliseconds()
+	baseReport.InputTokens = gwResp.Usage.PromptTokens
+	baseReport.OutputTokens = gwResp.Usage.CompletionTokens
+	baseReport.RiskLevel = risk
+	baseReport.Purpose = strings.TrimSpace(verdict.Purpose)
+	if baseReport.Purpose == "" {
+		baseReport.Purpose = manifest.Description
+	}
+	baseReport.SensitiveData = verdict.SensitiveData
+	baseReport.EvidenceRefs = verdict.EvidenceRefs
+	baseReport.VersionDiff = strings.TrimSpace(verdict.VersionDiff)
+	baseReport.Complete = true
+	baseReport.Error = ""
+	return baseReport, nil
 }
 
 // ValidateAndExtractPackage validates a Skill or Plugin Bundle ZIP (P02):
@@ -282,6 +435,22 @@ func ValidateAndExtractPackage(expectedKind string, rawZip []byte) (PackageManif
 		manifest.Components = pj.Components
 		if manifest.PluginKey == "" || manifest.Name == "" || manifest.Version == "" {
 			return PackageManifest{}, nil, nil, "", errors.New("plugin.json requires plugin_key/id, name, and version")
+		}
+		// P02: Validate supported execution components & dependency identifiers
+		supportedComponents := map[string]bool{
+			"mcp": true, "skill": true, "connector": true, "webhook": true, "ui_panel": true, "workflow_hook": true,
+		}
+		for _, comp := range manifest.Components {
+			c := strings.ToLower(strings.TrimSpace(comp))
+			if !supportedComponents[c] {
+				return PackageManifest{}, nil, nil, "", fmt.Errorf("unsupported plugin component %q", comp)
+			}
+		}
+		for _, dep := range manifest.Dependencies {
+			d := strings.TrimSpace(dep)
+			if d == "" || strings.ContainsAny(d, " /\\") {
+				return PackageManifest{}, nil, nil, "", fmt.Errorf("invalid plugin dependency %q", dep)
+			}
 		}
 	default:
 		return PackageManifest{}, nil, nil, "", fmt.Errorf("unsupported package kind: %s", expectedKind)
