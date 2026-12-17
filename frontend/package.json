@@ -1,0 +1,13 @@
+{
+  "name": "@domainry/praxis-plugins-frontend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/write-module-manifest.mjs"
+  },
+  "devDependencies": {
+    "@iconify-json/logos": "1.2.21",
+    "@iconify-json/lucide": "1.2.100",
+    "@iconify-json/ri": "1.2.10"
+  }
+}

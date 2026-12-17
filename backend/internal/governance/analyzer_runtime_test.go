@@ -9,6 +9,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -87,5 +89,51 @@ func TestAnalyzerRuntimeProofAndIsolation(t *testing.T) {
 			t.Fatal("unbound or reused proof")
 		}
 		ids[claims.JTI] = true
+	}
+}
+
+func TestAnalyzerRejectsUnrelatedReceipt(t *testing.T) {
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Praxis-Request-ID", "different-request")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "approved", "choices": []any{map[string]any{"message": map[string]string{"content": `{"risk_level":"low","purpose":"docs","evidence_refs":["SKILL.md"]}`}}},
+			"usage": map[string]int{"prompt_tokens": 10, "completion_tokens": 20},
+		})
+	}))
+	defer gateway.Close()
+	analyzer := testRuntimeAnalyzer(t, gateway.URL, "org")
+	report, err := analyzer.Analyze(t.Context(), "org", PackageManifest{}, StaticScanReport{}, nil, "")
+	if err == nil || report.Complete || report.RequestID != "" || report.InputTokens != 10 {
+		t.Fatalf("unexpected report for mismatched gateway receipt: %+v, err=%v", report, err)
+	}
+}
+
+func TestAnalyzerBindsEvidenceToSubmittedFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		refs  []string
+		valid bool
+	}{
+		{"submitted", []string{"docs/SKILL.md"}, true},
+		{"unknown", []string{"SKILL.md"}, false},
+		{"mixed", []string{"docs/SKILL.md", "missing.json"}, false},
+		{"empty", []string{""}, false},
+		{"traversal", []string{"docs/../docs/SKILL.md"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				content, _ := json.Marshal(map[string]any{"risk_level": "low", "purpose": "summarize", "evidence_refs": tc.refs})
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id": "receipt", "model": "approved", "choices": []any{map[string]any{"message": map[string]string{"content": string(content)}}},
+					"usage": map[string]int{"prompt_tokens": 10, "completion_tokens": 20},
+				})
+			}))
+			defer gateway.Close()
+			analyzer := testRuntimeAnalyzer(t, gateway.URL, "org")
+			report, err := analyzer.Analyze(t.Context(), "org", PackageManifest{}, StaticScanReport{}, map[string]string{"docs/SKILL.md": "Summarize meetings."}, "")
+			if (err == nil) != tc.valid || report.Complete != tc.valid || report.RequestID != "receipt" || report.OutputTokens != 20 {
+				t.Fatalf("unexpected result complete=%t, err=%v", report.Complete, err)
+			}
+		})
 	}
 }

@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 FROM golang:1.27.5-alpine AS builder
 WORKDIR /src/praxis-plugins
-COPY backend/go.mod ./
+COPY backend/go.mod backend/go.sum ./
 COPY backend/cmd ./cmd
 COPY backend/internal ./internal
 RUN mkdir -p /out /rootfs/var/lib/praxis-plugins \

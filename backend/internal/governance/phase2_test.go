@@ -4,9 +4,10 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
+
 	"strings"
 	"testing"
 )
@@ -31,27 +32,11 @@ func buildTestZip(t *testing.T, files map[string]string) []byte {
 }
 
 func TestPhase2SkillAndBundleLifecycleP02P03P04P05F01F02H02(t *testing.T) {
-	store, err := NewStore(filepath.Join(t.TempDir(), "phase2.sqlite"))
+	store, err := NewStore(testDSN(t), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
-
-	// --- F01: Workflow draft does not affect active definition; invalid approver config rejected ---
-	badDraft, err := store.SaveWorkflowDraft("t1", "admin-1", "req-wf-1", WorkflowDefinition{
-		BusinessType: WorkflowBusinessPluginPublish,
-		Nodes:        []WorkflowNode{{ID: "approve", Kind: "admin_approval", Label: "Approve", Required: true}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.PublishWorkflowDefinition("t1", "admin-1", "req-wf-2", badDraft.ID); err == nil {
-		t.Fatal("expected publish to fail when no approvers configured")
-	}
-	activeBefore, err := store.GetActiveWorkflowDefinition("t1", WorkflowBusinessPluginPublish)
-	if err != nil || activeBefore.Version != 1 {
-		t.Fatalf("expected active v1 untouched by draft, got %+v err=%v", activeBefore, err)
-	}
 
 	// --- P02: Invalid ZIPs (path traversal, missing SKILL.md) rejected ---
 	traversalZip := buildTestZip(t, map[string]string{"../evil.sh": "rm -rf /"})
@@ -70,12 +55,23 @@ func TestPhase2SkillAndBundleLifecycleP02P03P04P05F01F02H02(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"id": "gw-req-p03-999",
-			"model": "gpt-5-security-auditor",
-			"choices": [{"message": {"content": "{\"risk_level\":\"low\",\"purpose\":\"Enterprise skill\",\"sensitive_data\":[],\"evidence_refs\":[\"SKILL.md:ok\"],\"version_diff\":\"v1\"}"}}],
-			"usage": {"prompt_tokens": 312, "completion_tokens": 64}
-		}`))
+		var input struct{ Messages []struct{ Content string } }
+		var facts struct {
+			Snippets map[string]string
+			Paths    []string `json:"available_evidence_paths"`
+		}
+		if json.NewDecoder(r.Body).Decode(&input) != nil || len(input.Messages) != 2 || json.Unmarshal([]byte(input.Messages[1].Content), &facts) != nil || len(facts.Snippets) != 1 || len(facts.Paths) != 1 || facts.Snippets[facts.Paths[0]] == "" {
+			http.Error(w, "expected one package file", 400)
+			return
+		}
+		for ref := range facts.Snippets {
+			verdict, _ := json.Marshal(map[string]any{"risk_level": "low", "purpose": "Enterprise skill", "sensitive_data": []string{}, "evidence_refs": []string{ref}, "version_diff": "v1"})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "gw-req-p03-999", "model": "gpt-5-security-auditor",
+				"choices": []any{map[string]any{"message": map[string]string{"content": string(verdict)}}},
+				"usage":   map[string]int{"prompt_tokens": 312, "completion_tokens": 64},
+			})
+		}
 	}))
 	defer gwServer.Close()
 	t.Setenv("PRAXIS_LLM_GATEWAY_ROUTE", "primary")
@@ -105,7 +101,7 @@ func TestPhase2SkillAndBundleLifecycleP02P03P04P05F01F02H02(t *testing.T) {
 	if malAnalyzed.Status != VersionAnalysisFailed || malAnalyzed.StaticReport.Passed {
 		t.Fatalf("expected static scan blocking failure, got %+v", malAnalyzed)
 	}
-	if _, err := store.ReviewPackageVersion("t1", "admin-1", "", "req-mal-3", malVer.ID, "approved", "try force"); err == nil {
+	if _, err := store.applyPackageDecision("t1", "admin-1", "", "req-mal-3", malVer.ID, "approved", "try force", "flow-test", 1); err == nil {
 		t.Fatal("expected approval of static-blocked version to fail")
 	}
 
@@ -144,7 +140,7 @@ func TestPhase2SkillAndBundleLifecycleP02P03P04P05F01F02H02(t *testing.T) {
 		if _, failErr := store.AnalyzePackageVersion(context.Background(), "t1", "scanner-1", "trace-fail", v1.ID, nil, &GatewaySecurityAnalyzer{}); failErr == nil {
 			t.Fatalf("%s expected error when gateway is unconfigured", tc.kind)
 		}
-		if _, err := store.ReviewPackageVersion("t1", "admin-1", "", "trace-fail-approve", v1.ID, "approved", "should fail"); err == nil {
+		if _, err := store.applyPackageDecision("t1", "admin-1", "", "trace-fail-approve", v1.ID, "approved", "should fail", "flow-test", 1); err == nil {
 			t.Fatalf("%s must NOT be approvable after failed AI analysis", tc.kind)
 		}
 
@@ -158,22 +154,17 @@ func TestPhase2SkillAndBundleLifecycleP02P03P04P05F01F02H02(t *testing.T) {
 		}
 
 		// 3. Uploader self-approval rejected!
-		if _, err := store.ReviewPackageVersion("t1", "uploader-1", "", "trace-self", v1.ID, "approved", "self"); err == nil {
+		if _, err := store.applyPackageDecision("t1", "uploader-1", "", "trace-self", v1.ID, "approved", "self", "flow-test", 1); err == nil {
 			t.Fatalf("%s expected self-approval rejection", tc.kind)
 		}
 
-		// 3b. F01: Admin WITHOUT required workflow role ("enterprise_admin") MUST be rejected!
-		if _, err := store.ReviewPackageVersion("t1", "admin-no-role", "", "trace-norole", v1.ID, "approved", "no role", []string{"viewer"}); err == nil {
-			t.Fatalf("%s expected F01 role rejection when actor lacks designated role", tc.kind)
-		}
-
-		// 4. Admin WITH designated role approves v1 -> published atomically + workflow instance completed!
-		v1, err = store.ReviewPackageVersion("t1", "admin-1", "", "trace-"+tc.pluginKey+"-pub", v1.ID, "approved", "verified", []string{"praxis_tenant_administrator"})
+		// The signed workflow result is applied after domain checks.
+		v1, err = store.applyPackageDecision("t1", "admin-1", "", "trace-"+tc.pluginKey+"-pub", v1.ID, "approved", "verified", "flow-test", 1)
 		if err != nil || v1.Status != VersionPublished {
 			t.Fatalf("%s admin approve v1 failed: %+v err=%v", tc.kind, v1, err)
 		}
 		// Duplicate approval -> ErrConflict
-		if _, err := store.ReviewPackageVersion("t1", "admin-2", "", "trace-dup", v1.ID, "approved", "dup", []string{"praxis_tenant_administrator"}); err != ErrConflict {
+		if _, err := store.applyPackageDecision("t1", "admin-2", "", "trace-dup", v1.ID, "approved", "dup", "flow-test", 1); err != ErrConflict {
 			t.Fatalf("%s expected ErrConflict on duplicate approval, got %v", tc.kind, err)
 		}
 
@@ -200,7 +191,7 @@ func TestPhase2SkillAndBundleLifecycleP02P03P04P05F01F02H02(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := store.ReviewPackageVersion("t1", "admin-1", "", "trace-v2-rej", v2.ID, "rejected", "excessive scope", []string{"praxis_tenant_administrator"}); err != nil {
+		if _, err := store.applyPackageDecision("t1", "admin-1", "", "trace-v2-rej", v2.ID, "rejected", "excessive scope", "flow-test", 1); err != nil {
 			t.Fatal(err)
 		}
 		_, metaAfterRej, err := store.DownloadEmployeePackage("t1", tc.pluginKey, emp)
@@ -230,10 +221,10 @@ func TestPhase2SkillAndBundleLifecycleP02P03P04P05F01F02H02(t *testing.T) {
 		if _, err := store.AnalyzePackageVersion(context.Background(), "t1", "scanner-1", "trace-v3b-an", v3b.ID, nil, realAnalyzer); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := store.ReviewPackageVersion("t1", "admin-1", "", "trace-v3b-pub", v3b.ID, "approved", "ship 3.1.0", []string{"praxis_tenant_administrator"}); err != nil {
+		if _, err := store.applyPackageDecision("t1", "admin-1", "", "trace-v3b-pub", v3b.ID, "approved", "ship 3.1.0", "flow-test", 1); err != nil {
 			t.Fatalf("%s expected v3b publish to succeed, got %v", tc.kind, err)
 		}
-		if _, err := store.ReviewPackageVersion("t1", "admin-1", "", "trace-v2b-stale", v2b.ID, "approved", "stale 2.1.0", []string{"praxis_tenant_administrator"}); err == nil {
+		if _, err := store.applyPackageDecision("t1", "admin-1", "", "trace-v2b-stale", v2b.ID, "approved", "stale 2.1.0", "flow-test", 1); err == nil {
 			t.Fatalf("%s P04 VIOLATION: stale v2b approval silently downgraded 3.1.0 to 2.1.0!", tc.kind)
 		}
 		_, metaStay, err := store.DownloadEmployeePackage("t1", tc.pluginKey, emp)
@@ -243,7 +234,7 @@ func TestPhase2SkillAndBundleLifecycleP02P03P04P05F01F02H02(t *testing.T) {
 
 		// 7. F02: Workflow instance pinned to definition v1 & idempotent notification retry
 		inst, err := store.GetWorkflowInstance("t1", v1.WorkflowInstID)
-		if err != nil || inst.DefinitionVersion != 1 || inst.Status != "approved" {
+		if err != nil || inst.DefinitionID != "flow-test" || inst.DefinitionVersion != 1 || inst.Status != "approved" {
 			t.Fatalf("unexpected workflow instance: %+v err=%v", inst, err)
 		}
 		// F02: Unconfigured notification channel must fail and preserve real last_error
@@ -276,7 +267,7 @@ func TestPhase2SkillAndBundleLifecycleP02P03P04P05F01F02H02(t *testing.T) {
 		if _, _, err := store.DownloadEmployeePackage("t1", tc.pluginKey, emp); err == nil {
 			t.Fatalf("%s should fail immediately after emergency revoke", tc.kind)
 		}
-		if _, err := store.ReviewPackageVersion("t1", "admin-1", "", "trace-v3-hijack", v3.ID, "approved", "try revive", []string{"praxis_tenant_administrator"}); err == nil {
+		if _, err := store.applyPackageDecision("t1", "admin-1", "", "trace-v3-hijack", v3.ID, "approved", "try revive", "flow-test", 1); err == nil {
 			t.Fatalf("%s P04 VIOLATION: approving pre-revoke version revived emergency-revoked plugin!", tc.kind)
 		}
 		if _, _, err := store.DownloadEmployeePackage("t1", tc.pluginKey, emp); err == nil {
@@ -305,5 +296,60 @@ func TestPhase2SkillAndBundleLifecycleP02P03P04P05F01F02H02(t *testing.T) {
 	hExport.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/plugins-management/v1/audit/export?target_key=skill_corp_summary", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "package.published") {
 		t.Fatalf("expected 200 CSV with package.published, got %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestVersionUploadRejectsDifferentTarget(t *testing.T) {
+	store, err := NewStore(testDSN(t), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	handler := NewHandler(store, staticVerifier{caller: adminCaller("org", "publisher")})
+	zip := buildTestZip(t, map[string]string{"SKILL.md": "name: Summary\nplugin_key: skill_summary\nversion: 2.0.0\ndescription: Team summary"})
+	for _, tc := range []struct {
+		query string
+		code  int
+	}{{"&target=another", 400}, {"&target=skill_summary", 409}, {"", 201}} {
+		req := httptest.NewRequest(http.MethodPost, "/api/plugins-management/v1/packages/upload?kind=skill"+tc.query, bytes.NewReader(zip))
+		req.Header.Set("Content-Type", "application/zip")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != tc.code {
+			t.Fatalf("%s: got %d want %d %s", tc.query, w.Code, tc.code, w.Body.String())
+		}
+	}
+}
+
+func TestWorkflowAccess(t *testing.T) {
+	store, err := NewStore(testDSN(t), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	req, err := store.CreateRequest("org", "alice", "", "submit", PluginAccessRequest{Manager: "lead", ApplicantName: "Alice", PluginKey: "github", Name: "GitHub", Justification: "review", RequestedCapabilities: []string{"list_issues"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := workflowCommand{Tenant: "org"}
+	batch, err := store.workflow(context.Background(), q)
+	if err != nil || len(batch.Items) != 1 || batch.Items[0].Manager != "lead" || !batch.Items[0].RequiresTools {
+		t.Fatal(batch, err)
+	}
+	q.ID = req.ID
+	q.Source = batch.Items[0].Source
+	q.Run = "workflow-id"
+	q.Reviewer = "lead"
+	q.Decision = "approved"
+	q.Revision = req.TargetRevision
+	if _, err = store.workflow(context.Background(), q); err == nil {
+		t.Fatal("missing tools accepted")
+	}
+	q.Tools = []string{"list_issues"}
+	for i := 0; i < 2; i++ {
+		res, e := store.workflow(context.Background(), q)
+		if e != nil || !res.Applied {
+			t.Fatal(res, e)
+		}
 	}
 }

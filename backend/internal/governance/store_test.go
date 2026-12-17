@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
+
 	"strings"
 	"testing"
 	"time"
@@ -58,7 +58,7 @@ func memberCaller(tenant, user string, orgs, ancestorOrgs, roles []string) Calle
 }
 
 func TestA03CredentialSeparationAndAuditSanitization(t *testing.T) {
-	store, err := NewStore(filepath.Join(t.TempDir(), "gov.sqlite"))
+	store, err := NewStore(testDSN(t), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func TestA03CredentialSeparationAndAuditSanitization(t *testing.T) {
 }
 
 func TestA01TrustedIdentityRBACAndCrossTenantRejection(t *testing.T) {
-	store, err := NewStore(filepath.Join(t.TempDir(), "gov.sqlite"))
+	store, err := NewStore(testDSN(t), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestA01TrustedIdentityRBACAndCrossTenantRejection(t *testing.T) {
 }
 
 func TestA02SharedAuthorizationRulesDenyOverridesAllowAndActionIsolation(t *testing.T) {
-	store, err := NewStore(filepath.Join(t.TempDir(), "gov.sqlite"))
+	store, err := NewStore(testDSN(t), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,8 +261,9 @@ func TestA02SharedAuthorizationRulesDenyOverridesAllowAndActionIsolation(t *test
 }
 
 func TestP01ApprovalConcurrencyAndScopedGrantAndP07Persistence(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "persist.sqlite")
-	store, err := NewStore(dbPath)
+	packages := t.TempDir()
+	dsn := testDSN(t)
+	store, err := NewStore(dsn, packages)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -357,20 +358,20 @@ func TestP01ApprovalConcurrencyAndScopedGrantAndP07Persistence(t *testing.T) {
 	// P07: Persistence across restart + unlimited audit retention (>500 rows)
 	for i := 0; i < 510; i++ {
 		_, _ = store.UpsertAuthRule("t1", "admin-1", "", "bulk", AuthRule{
-			ID:        "rule_bulk_test",
-			PluginKey: "github",
-			Effect:    EffectAllow,
-			ScopeType: ScopeUser,
-			ScopeID:   "emp-bulk",
-			Actions:   []string{ActionUse},
+			ID:           "rule_bulk_test",
+			PluginKey:    "github",
+			Effect:       EffectAllow,
+			ScopeType:    ScopeUser,
+			ScopeID:      "emp-bulk",
+			Actions:      []string{ActionUse},
 			ValidUntilMs: time.Now().UTC().Add(time.Hour).UnixMilli(),
 		})
 	}
 	_ = store.Close()
 
-	reopened, err := NewStore(dbPath)
+	reopened, err := NewStore(dsn, packages)
 	if err != nil {
-		t.Fatalf("reopen sqlite: %v", err)
+		t.Fatalf("reopen PostgreSQL: %v", err)
 	}
 	defer reopened.Close()
 

@@ -1,10 +1,10 @@
 package main
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"os"
-	"path/filepath"
 
 	"verdent.ai/praxis-plugins/internal/governance"
 )
@@ -14,17 +14,17 @@ func main() {
 	if addr == "" {
 		addr = "127.0.0.1:31950"
 	}
-	dataFile := os.Getenv("PRAXIS_PLUGINS_DATA")
-	if dataFile == "" {
-		dataFile = filepath.Join("data", "plugins-governance.sqlite")
-	}
-	store, err := governance.NewStore(dataFile)
+	store, err := governance.NewStore(os.Getenv("DATABASE_DSN"), os.Getenv("PRAXIS_PLUGINS_BLOB_DIR"))
 	if err != nil {
 		log.Fatalf("init praxis-plugins store: %v", err)
 	}
 	defer func() { _ = store.Close() }()
-	log.Printf("praxis-plugins listening on http://%s (data=%s)", addr, dataFile)
-	if err := http.ListenAndServe(addr, governance.NewHandler(store)); err != nil {
+	log.Printf("praxis-plugins listening on http://%s", addr)
+	handler, err := governance.OpenHandler(context.Background(), store)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := http.ListenAndServe(addr, handler); err != nil {
 		log.Fatalf("server exited: %v", err)
 	}
 }

@@ -2,12 +2,19 @@
   "schema": "praxis-console-source-module-v1",
   "module_key": "praxis-plugins",
   "owner_service": "praxis-plugins",
-  "version": "0.2.2",
+  "version": "0.3.4",
   "shell_contract_version": "praxis-console-shell-v1",
-  "frontend_entry": "/praxis/modules/praxis-plugins/0.2.2/praxis-plugins-module.v0.2.2.js",
-  "content_digest_sha256": "1334798e2ce0a8a8773ff7a3182ed8042e6b120b90945cdc92e93c225f2b202d",
-  "integrity": "sha256-EzR5jizgqKh3P/ejGC7YBC5rEguQlFzckuk8Il8rIC0=",
+  "frontend_entry": "/praxis/modules/praxis-plugins/0.3.4/praxis-plugins-module.v0.3.4.js",
+  "content_digest_sha256": "8f1a8c42e4ce51588b34a428a1d528e253d37ae93bbde0cfb953c87df4ce75c0",
+  "integrity": "sha256-jxqMQuTOUViLNKQoodUo4lPTeuk7veDPuVPIffTOdcA=",
   "routes": [
+    {
+      "path": "/plugins/mine",
+      "export": "mountEmployeePlugins",
+      "required_capabilities": [
+        "code.workspaces.read"
+      ]
+    },
     {
       "path": "/plugins",
       "export": "mountPraxisPluginsModule",
@@ -17,6 +24,20 @@
     }
   ],
   "navigation": [
+    {
+      "group": "development",
+      "key": "employee-plugins",
+      "route": "/plugins/mine",
+      "icon": "boxes",
+      "labels": {
+        "en-US": "My plugins",
+        "zh-CN": "我的插件",
+        "ja-JP": "マイプラグイン"
+      },
+      "required_capabilities": [
+        "code.workspaces.read"
+      ]
+    },
     {
       "group": "security",
       "key": "plugins-management",
@@ -33,6 +54,16 @@
     }
   ],
   "api_bindings": [
+    {
+      "audience": "praxis-control",
+      "path_prefixes": [
+        "/api/code/v1/workspaces/"
+      ],
+      "methods": [
+        "POST"
+      ],
+      "browser_session_path": "/api/code/v1/auth"
+    },
     {
       "audience": "praxis-plugins",
       "path_prefixes": [

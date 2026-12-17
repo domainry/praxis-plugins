@@ -71,19 +71,19 @@ func (s *Store) initPhase3Schema() error {
 			credential_grant_id TEXT NOT NULL DEFAULT '',
 			allowed_domains_json TEXT NOT NULL DEFAULT '[]',
 			blocked_domains_json TEXT NOT NULL DEFAULT '[]',
-			timeout_ms INTEGER NOT NULL DEFAULT 10000,
-			max_results INTEGER NOT NULL DEFAULT 10,
-			search_enabled INTEGER NOT NULL DEFAULT 1,
-			fetch_enabled INTEGER NOT NULL DEFAULT 0,
+			timeout_ms BIGINT NOT NULL DEFAULT 10000,
+			max_results BIGINT NOT NULL DEFAULT 10,
+			search_enabled BIGINT NOT NULL DEFAULT 1,
+			fetch_enabled BIGINT NOT NULL DEFAULT 0,
 			updated_by TEXT NOT NULL DEFAULT '',
-			updated_at_ms INTEGER NOT NULL,
-			revision INTEGER NOT NULL DEFAULT 1
+			updated_at_ms BIGINT NOT NULL,
+			revision BIGINT NOT NULL DEFAULT 1
 		)`,
 		`CREATE TABLE IF NOT EXISTS tenant_init_records (
 			tenant_id TEXT PRIMARY KEY,
 			initialized_by TEXT NOT NULL,
-			initialized_at_ms INTEGER NOT NULL,
-			revision INTEGER NOT NULL DEFAULT 1
+			initialized_at_ms BIGINT NOT NULL,
+			revision BIGINT NOT NULL DEFAULT 1
 		)`,
 	}
 	for _, stmt := range stmts {
@@ -119,7 +119,7 @@ func (s *Store) UpsertWebToolsConfig(tenantID, actor, requestID string, cfg WebT
 	}
 	now := time.Now().UTC().UnixMilli()
 	var prevRev int64
-	_ = tx.QueryRow(`SELECT revision FROM web_tools_configs WHERE tenant_id = ?`, tenantID).Scan(&prevRev)
+	_ = tx.QueryRow(`SELECT revision FROM web_tools_configs WHERE tenant_id = $1`, tenantID).Scan(&prevRev)
 	cfg.TenantID = tenantID
 	cfg.UpdatedBy = actor
 	cfg.UpdatedAt = now
@@ -135,7 +135,7 @@ func (s *Store) UpsertWebToolsConfig(tenantID, actor, requestID string, cfg WebT
 		INSERT INTO web_tools_configs (
 			tenant_id, provider, credential_secret_id, credential_grant_id, allowed_domains_json, blocked_domains_json,
 			timeout_ms, max_results, search_enabled, fetch_enabled, updated_by, updated_at_ms, revision
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		ON CONFLICT(tenant_id) DO UPDATE SET
 			provider=excluded.provider, credential_secret_id=excluded.credential_secret_id,
 			credential_grant_id=excluded.credential_grant_id, allowed_domains_json=excluded.allowed_domains_json,
@@ -166,7 +166,7 @@ func (s *Store) UpsertWebToolsConfig(tenantID, actor, requestID string, cfg WebT
 			tenant_id, plugin_key, kind, source_type, name, description, status, risk_tier,
 			active_version, allowed_tools_json, denied_tools_json, tool_digests_json, allowed_roles_json,
 			approved_by, approved_at_ms, updated_at_ms, revision
-		) VALUES (?, ?, 'mcp', 'builtin', '企业联网工具 (Web Search & Fetch)', '受管联网搜索与网页正文抓取', ?, 'medium', '1.0.0', ?, '[]', '{}', '[]', ?, ?, ?, 1)
+		) VALUES ($1, $2, 'mcp', 'builtin', '企业联网工具 (Web Search & Fetch)', '受管联网搜索与网页正文抓取', $3, 'medium', '1.0.0', $4, '[]', '{}', '[]', $5, $6, $7, 1)
 		ON CONFLICT(tenant_id, plugin_key) DO UPDATE SET
 			status=excluded.status, allowed_tools_json=excluded.allowed_tools_json, updated_at_ms=excluded.updated_at_ms, revision=plugin_catalog_entries.revision+1
 	`, tenantID, BuiltinWebToolsPluginKey, status, marshalJSON(tools, "[]"), actor, now, now)
@@ -185,7 +185,7 @@ func (s *Store) GetWebToolsConfig(tenantID string) (WebToolsConfig, error) {
 	err := s.db.QueryRow(`
 		SELECT tenant_id, provider, credential_secret_id, credential_grant_id, allowed_domains_json, blocked_domains_json,
 		       timeout_ms, max_results, search_enabled, fetch_enabled, updated_by, updated_at_ms, revision
-		FROM web_tools_configs WHERE tenant_id = ?
+		FROM web_tools_configs WHERE tenant_id = $1
 	`, tenantID).Scan(&cfg.TenantID, &cfg.Provider, &cfg.CredentialSecret, &cfg.CredentialGrant,
 		&allowedJSON, &blockedJSON, &cfg.TimeoutMillis, &cfg.MaxResults, &sInt, &fInt, &cfg.UpdatedBy, &cfg.UpdatedAt, &cfg.Revision)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -362,7 +362,7 @@ func (s *Store) InitializeTenant(tenantID, actor, requestID string) (TenantInitR
 
 	var prevAt int64
 	already := false
-	err = tx.QueryRow(`SELECT initialized_at_ms FROM tenant_init_records WHERE tenant_id = ?`, tenantID).Scan(&prevAt)
+	err = tx.QueryRow(`SELECT initialized_at_ms FROM tenant_init_records WHERE tenant_id = $1`, tenantID).Scan(&prevAt)
 	if err == nil {
 		already = true
 	}
@@ -370,15 +370,9 @@ func (s *Store) InitializeTenant(tenantID, actor, requestID string) (TenantInitR
 	if err := s.ensureTenantSeededTx(tx, tenantID); err != nil {
 		return TenantInitResult{}, err
 	}
-	if _, err := s.ensureDefaultWorkflowTx(tx, tenantID, WorkflowBusinessPluginPublish); err != nil {
-		return TenantInitResult{}, err
-	}
-	if _, err := s.ensureDefaultWorkflowTx(tx, tenantID, WorkflowBusinessQuotaRequest); err != nil {
-		return TenantInitResult{}, err
-	}
 	now := time.Now().UTC().UnixMilli()
 	if !already {
-		_, err = tx.Exec(`INSERT OR IGNORE INTO tenant_init_records (tenant_id, initialized_by, initialized_at_ms, revision) VALUES (?, ?, ?, 1)`,
+		_, err = tx.Exec(`INSERT INTO tenant_init_records (tenant_id, initialized_by, initialized_at_ms, revision) VALUES ($1, $2, $3, 1) ON CONFLICT DO NOTHING`,
 			tenantID, actor, now)
 		if err != nil {
 			return TenantInitResult{}, err
@@ -397,17 +391,17 @@ func (s *Store) InitializeTenant(tenantID, actor, requestID string) (TenantInitR
 }
 
 func (s *Store) CheckTenantReadiness(tenantID string) TenantInitResult {
-	var catCount, wfCount, webCount int
-	_ = s.db.QueryRow(`SELECT COUNT(1) FROM plugin_catalog_entries WHERE tenant_id = ?`, tenantID).Scan(&catCount)
-	_ = s.db.QueryRow(`SELECT COUNT(1) FROM workflow_definitions WHERE tenant_id = ? AND status = 'published'`, tenantID).Scan(&wfCount)
-	_ = s.db.QueryRow(`SELECT COUNT(1) FROM web_tools_configs WHERE tenant_id = ?`, tenantID).Scan(&webCount)
+	var catCount, webCount int
+	_ = s.db.QueryRow(`SELECT COUNT(1) FROM plugin_catalog_entries WHERE tenant_id = $1`, tenantID).Scan(&catCount)
+	workflowReady := len(os.Getenv("PRAXIS_WORKFLOW_KEY")) >= 32
+	_ = s.db.QueryRow(`SELECT COUNT(1) FROM web_tools_configs WHERE tenant_id = $1`, tenantID).Scan(&webCount)
 
 	items := []TenantReadinessItem{
 		{Component: "plugins_catalog", Ready: catCount > 0, Detail: fmt.Sprintf("%d catalog entries", catCount)},
-		{Component: "approval_workflows", Ready: wfCount >= 2, Detail: fmt.Sprintf("%d published workflow definitions", wfCount)},
+		{Component: "approval_workflows", Ready: workflowReady, Detail: "Approval connector configured by console"},
 		{Component: "web_tools", Ready: webCount > 0, Detail: map[bool]string{true: "configured", false: "not configured"}[webCount > 0]},
 	}
-	allReady := catCount > 0 && wfCount >= 2
+	allReady := catCount > 0 && workflowReady
 
 	probeDeps := []struct {
 		component string

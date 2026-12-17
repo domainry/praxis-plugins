@@ -21,32 +21,7 @@ const (
 	CapAuditExport = "plugins.audit.export"
 
 	WorkflowBusinessPluginPublish = "plugin_publish"
-	WorkflowBusinessQuotaRequest  = "quota_request"
 )
-
-type WorkflowNode struct {
-	ID        string   `json:"id"`
-	Kind      string   `json:"kind"` // static_scan | ai_analysis | admin_approval | publish
-	Label     string   `json:"label"`
-	Required  bool     `json:"required"`
-	Roles     []string `json:"roles,omitempty"`
-	Approvers []string `json:"approvers,omitempty"`
-}
-
-type WorkflowDefinition struct {
-	ID              string         `json:"id"`
-	TenantID        string         `json:"tenant_id"`
-	BusinessType    string         `json:"business_type"` // plugin_publish | quota_request
-	Version         int64          `json:"version"`
-	Status          string         `json:"status"` // draft | published | archived
-	Nodes           []WorkflowNode `json:"nodes"`
-	ApproverRoles   []string       `json:"approver_roles"`
-	ApproverUserIDs []string       `json:"approver_user_ids,omitempty"`
-	ForbidSelf      bool           `json:"forbid_self"`
-	CreatedBy       string         `json:"created_by"`
-	PublishedAt     int64          `json:"published_at,omitempty"`
-	UpdatedAt       int64          `json:"updated_at"`
-}
 
 type WorkflowInstance struct {
 	ID                string `json:"id"`
@@ -111,34 +86,19 @@ func (s *Store) initPhase2Schema() error {
 			reviewed_by TEXT NOT NULL DEFAULT '',
 			review_note TEXT NOT NULL DEFAULT '',
 			workflow_instance_id TEXT NOT NULL DEFAULT '',
-			created_at_ms INTEGER NOT NULL,
-			updated_at_ms INTEGER NOT NULL,
-			revision INTEGER NOT NULL DEFAULT 1,
-			base_catalog_revision INTEGER NOT NULL DEFAULT 0,
+			created_at_ms BIGINT NOT NULL,
+			updated_at_ms BIGINT NOT NULL,
+			revision BIGINT NOT NULL DEFAULT 1,
+			base_catalog_revision BIGINT NOT NULL DEFAULT 0,
 			UNIQUE(tenant_id, plugin_key, version)
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_plugin_versions_lookup ON plugin_versions(tenant_id, plugin_key, status)`,
-		`CREATE TABLE IF NOT EXISTS workflow_definitions (
-			id TEXT PRIMARY KEY,
-			tenant_id TEXT NOT NULL,
-			business_type TEXT NOT NULL,
-			version INTEGER NOT NULL,
-			status TEXT NOT NULL DEFAULT 'draft',
-			nodes_json TEXT NOT NULL,
-			approver_roles_json TEXT NOT NULL DEFAULT '[]',
-			approver_users_json TEXT NOT NULL DEFAULT '[]',
-			forbid_self INTEGER NOT NULL DEFAULT 1,
-			created_by TEXT NOT NULL,
-			published_at_ms INTEGER NOT NULL DEFAULT 0,
-			updated_at_ms INTEGER NOT NULL
-		)`,
-		`CREATE INDEX IF NOT EXISTS idx_workflow_defs_active ON workflow_definitions(tenant_id, business_type, status, version DESC)`,
 		`CREATE TABLE IF NOT EXISTS workflow_instances (
 			id TEXT PRIMARY KEY,
 			tenant_id TEXT NOT NULL,
 			business_type TEXT NOT NULL,
 			definition_id TEXT NOT NULL,
-			definition_version INTEGER NOT NULL,
+			definition_version BIGINT NOT NULL,
 			resource_key TEXT NOT NULL,
 			resource_version_id TEXT NOT NULL,
 			current_node TEXT NOT NULL,
@@ -147,9 +107,9 @@ func (s *Store) initPhase2Schema() error {
 			handled_by TEXT NOT NULL DEFAULT '',
 			decision TEXT NOT NULL DEFAULT '',
 			decision_note TEXT NOT NULL DEFAULT '',
-			retry_count INTEGER NOT NULL DEFAULT 0,
-			created_at_ms INTEGER NOT NULL,
-			updated_at_ms INTEGER NOT NULL
+			retry_count BIGINT NOT NULL DEFAULT 0,
+			created_at_ms BIGINT NOT NULL,
+			updated_at_ms BIGINT NOT NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS workflow_notifications (
 			id TEXT PRIMARY KEY,
@@ -158,9 +118,9 @@ func (s *Store) initPhase2Schema() error {
 			event_type TEXT NOT NULL,
 			recipient TEXT NOT NULL,
 			status TEXT NOT NULL,
-			attempts INTEGER NOT NULL DEFAULT 1,
+			attempts BIGINT NOT NULL DEFAULT 1,
 			last_error TEXT NOT NULL DEFAULT '',
-			last_sent_at_ms INTEGER NOT NULL,
+			last_sent_at_ms BIGINT NOT NULL,
 			UNIQUE(tenant_id, instance_id, event_type, recipient)
 		)`,
 	}
@@ -169,164 +129,10 @@ func (s *Store) initPhase2Schema() error {
 			return fmt.Errorf("init phase2 schema: %w", err)
 		}
 	}
-	_, _ = s.db.Exec(`ALTER TABLE plugin_versions ADD COLUMN base_catalog_revision INTEGER NOT NULL DEFAULT 0`)
 	return nil
 }
 
-// --- F01: Versioned Workflow Definitions ---
-
-func (s *Store) ensureDefaultWorkflowTx(tx *sql.Tx, tenantID, businessType string) (WorkflowDefinition, error) {
-	var def WorkflowDefinition
-	var nodesJSON, rolesJSON, usersJSON string
-	var forbidSelf int
-	err := tx.QueryRow(`
-		SELECT id, tenant_id, business_type, version, status, nodes_json, approver_roles_json, approver_users_json, forbid_self, created_by, published_at_ms, updated_at_ms
-		FROM workflow_definitions
-		WHERE tenant_id = ? AND business_type = ? AND status = 'published'
-		ORDER BY version DESC LIMIT 1
-	`, tenantID, businessType).Scan(
-		&def.ID, &def.TenantID, &def.BusinessType, &def.Version, &def.Status,
-		&nodesJSON, &rolesJSON, &usersJSON, &forbidSelf, &def.CreatedBy, &def.PublishedAt, &def.UpdatedAt,
-	)
-	if err == nil {
-		_ = json.Unmarshal([]byte(nodesJSON), &def.Nodes)
-		def.ApproverRoles = unmarshalStringSlice(rolesJSON)
-		def.ApproverUserIDs = unmarshalStringSlice(usersJSON)
-		def.ForbidSelf = forbidSelf != 0
-		return def, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return WorkflowDefinition{}, err
-	}
-	now := time.Now().UTC().UnixMilli()
-	def = WorkflowDefinition{
-		ID:           newID("wfdef"),
-		TenantID:     tenantID,
-		BusinessType: businessType,
-		Version:      1,
-		Status:       "published",
-		Nodes: []WorkflowNode{
-			{ID: "static_scan", Kind: "static_scan", Label: "静态安全检查", Required: true},
-			{ID: "ai_analysis", Kind: "ai_analysis", Label: "受管模型安全分析", Required: true},
-			{ID: "admin_approval", Kind: "admin_approval", Label: "管理员人工审批", Required: true, Roles: []string{"praxis_tenant_administrator", "security_admin"}},
-			{ID: "publish", Kind: "publish", Label: "发布生效", Required: true},
-		},
-		ApproverRoles: []string{"praxis_tenant_administrator", "security_admin"},
-		ForbidSelf:    true,
-		CreatedBy:     "system",
-		PublishedAt:   now,
-		UpdatedAt:     now,
-	}
-	_, err = tx.Exec(`
-		INSERT INTO workflow_definitions (id, tenant_id, business_type, version, status, nodes_json, approver_roles_json, approver_users_json, forbid_self, created_by, published_at_ms, updated_at_ms)
-		VALUES (?, ?, ?, 1, 'published', ?, ?, '[]', 1, 'system', ?, ?)
-	`, def.ID, tenantID, businessType, marshalJSON(def.Nodes, "[]"), marshalJSON(def.ApproverRoles, "[]"), now, now)
-	return def, err
-}
-
-func (s *Store) SaveWorkflowDraft(tenantID, actor, requestID string, def WorkflowDefinition) (WorkflowDefinition, error) {
-	if def.BusinessType == "" {
-		return WorkflowDefinition{}, errors.New("business_type is required")
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return WorkflowDefinition{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	now := time.Now().UTC().UnixMilli()
-	var maxVer int64
-	_ = tx.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM workflow_definitions WHERE tenant_id = ? AND business_type = ?`, tenantID, def.BusinessType).Scan(&maxVer)
-	def.ID = newID("wfdef")
-	def.TenantID = tenantID
-	def.Version = maxVer + 1
-	def.Status = "draft"
-	def.CreatedBy = actor
-	def.UpdatedAt = now
-	forbidInt := 0
-	if def.ForbidSelf {
-		forbidInt = 1
-	}
-	if _, err := tx.Exec(`
-		INSERT INTO workflow_definitions (id, tenant_id, business_type, version, status, nodes_json, approver_roles_json, approver_users_json, forbid_self, created_by, published_at_ms, updated_at_ms)
-		VALUES (?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, 0, ?)
-	`, def.ID, tenantID, def.BusinessType, def.Version, marshalJSON(def.Nodes, "[]"),
-		marshalJSON(def.ApproverRoles, "[]"), marshalJSON(def.ApproverUserIDs, "[]"), forbidInt, actor, now); err != nil {
-		return WorkflowDefinition{}, err
-	}
-	_ = appendAuditTx(tx, tenantID, requestID, actor, "", "workflow.draft_saved", def.BusinessType, fmt.Sprintf("v%d", def.Version), "succeeded", "id="+def.ID, now)
-	if err := tx.Commit(); err != nil {
-		return WorkflowDefinition{}, err
-	}
-	return def, nil
-}
-
-func (s *Store) PublishWorkflowDefinition(tenantID, actor, requestID, defID string) (WorkflowDefinition, error) {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return WorkflowDefinition{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	var def WorkflowDefinition
-	var nodesJSON, rolesJSON, usersJSON string
-	var forbidSelf int
-	err = tx.QueryRow(`
-		SELECT id, tenant_id, business_type, version, status, nodes_json, approver_roles_json, approver_users_json, forbid_self, created_by, published_at_ms, updated_at_ms
-		FROM workflow_definitions WHERE id = ? AND tenant_id = ?
-	`, defID, tenantID).Scan(
-		&def.ID, &def.TenantID, &def.BusinessType, &def.Version, &def.Status,
-		&nodesJSON, &rolesJSON, &usersJSON, &forbidSelf, &def.CreatedBy, &def.PublishedAt, &def.UpdatedAt,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return WorkflowDefinition{}, ErrNotFound
-	}
-	if err != nil {
-		return WorkflowDefinition{}, err
-	}
-	_ = json.Unmarshal([]byte(nodesJSON), &def.Nodes)
-	def.ApproverRoles = unmarshalStringSlice(rolesJSON)
-	def.ApproverUserIDs = unmarshalStringSlice(usersJSON)
-	def.ForbidSelf = forbidSelf != 0
-
-	// F01: Validate approver config before allowing publish!
-	if len(def.ApproverRoles) == 0 && len(def.ApproverUserIDs) == 0 {
-		return WorkflowDefinition{}, errors.New("workflow definition must configure at least one approver role or user")
-	}
-	if len(def.Nodes) == 0 {
-		return WorkflowDefinition{}, errors.New("workflow definition must contain at least one node")
-	}
-
-	now := time.Now().UTC().UnixMilli()
-	_, _ = tx.Exec(`UPDATE workflow_definitions SET status = 'archived', updated_at_ms = ? WHERE tenant_id = ? AND business_type = ? AND status = 'published'`, now, tenantID, def.BusinessType)
-	if _, err := tx.Exec(`UPDATE workflow_definitions SET status = 'published', published_at_ms = ?, updated_at_ms = ? WHERE id = ? AND tenant_id = ?`, now, now, defID, tenantID); err != nil {
-		return WorkflowDefinition{}, err
-	}
-	def.Status = "published"
-	def.PublishedAt = now
-	def.UpdatedAt = now
-	_ = appendAuditTx(tx, tenantID, requestID, actor, "", "workflow.published", def.BusinessType, fmt.Sprintf("v%d", def.Version), "succeeded", "id="+def.ID, now)
-	if err := tx.Commit(); err != nil {
-		return WorkflowDefinition{}, err
-	}
-	return def, nil
-}
-
-func (s *Store) GetActiveWorkflowDefinition(tenantID, businessType string) (WorkflowDefinition, error) {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return WorkflowDefinition{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	def, err := s.ensureDefaultWorkflowTx(tx, tenantID, businessType)
-	if err != nil {
-		return WorkflowDefinition{}, err
-	}
-	_ = tx.Commit()
-	return def, nil
-}
-
-// --- P02: Upload Candidate Package Version (Skill or Plugin Bundle) ---
-
-func (s *Store) UploadPackageVersion(ctx context.Context, tenantID, actor, actorService, requestID, expectedKind string, rawZip []byte, updatePolicy string) (PluginVersion, error) {
+func (s *Store) UploadPackageVersion(ctx context.Context, tenantID, actor, actorService, requestID, expectedKind string, rawZip []byte, updatePolicy string, applicant ...CallerIdentity) (PluginVersion, error) {
 	manifest, _, _, pkgSHA, err := ValidateAndExtractPackage(expectedKind, rawZip)
 	if err != nil {
 		return PluginVersion{}, err
@@ -350,16 +156,19 @@ func (s *Store) UploadPackageVersion(ctx context.Context, tenantID, actor, actor
 	if err := s.ensureTenantSeededTx(tx, tenantID); err != nil {
 		return PluginVersion{}, err
 	}
-	wfDef, err := s.ensureDefaultWorkflowTx(tx, tenantID, WorkflowBusinessPluginPublish)
-	if err != nil {
-		return PluginVersion{}, err
-	}
 	now := time.Now().UTC().UnixMilli()
 	verID := newID("ver")
 	instID := newID("wfi")
+	var who CallerIdentity
+	if len(applicant) > 0 {
+		who = applicant[0]
+	}
+	if _, err := tx.Exec("INSERT INTO plugin_workflow_applicants VALUES($1,$2,$3,$4)", tenantID, verID, who.Manager, who.ApplicantName); err != nil {
+		return PluginVersion{}, err
+	}
 
 	var baseCatRev int64
-	if lookupErr := tx.QueryRow(`SELECT revision FROM plugin_catalog_entries WHERE tenant_id = ? AND plugin_key = ?`, tenantID, manifest.PluginKey).Scan(&baseCatRev); lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
+	if lookupErr := tx.QueryRow(`SELECT revision FROM plugin_catalog_entries WHERE tenant_id = $1 AND plugin_key = $2`, tenantID, manifest.PluginKey).Scan(&baseCatRev); lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
 		return PluginVersion{}, lookupErr
 	}
 
@@ -388,7 +197,7 @@ func (s *Store) UploadPackageVersion(ctx context.Context, tenantID, actor, actor
 			id, tenant_id, plugin_key, version, kind, source_type, status, update_policy,
 			package_path, package_sha256, manifest_json, uploaded_by, workflow_instance_id,
 			created_at_ms, updated_at_ms, revision, base_catalog_revision
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 1, $16)
 	`, ver.ID, tenantID, ver.PluginKey, ver.Version, ver.Kind, ver.SourceType, ver.Status, ver.UpdatePolicy,
 		ver.PackagePath, ver.PackageSHA256, marshalJSON(ver.Manifest, "{}"), ver.UploadedBy, ver.WorkflowInstID, now, now, baseCatRev); err != nil {
 		return PluginVersion{}, fmt.Errorf("version already exists or insert failed: %w", err)
@@ -398,8 +207,8 @@ func (s *Store) UploadPackageVersion(ctx context.Context, tenantID, actor, actor
 		INSERT INTO workflow_instances (
 			id, tenant_id, business_type, definition_id, definition_version, resource_key, resource_version_id,
 			current_node, status, submitted_by, created_at_ms, updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, 'static_scan', 'running', ?, ?, ?)
-	`, instID, tenantID, WorkflowBusinessPluginPublish, wfDef.ID, wfDef.Version, ver.PluginKey, ver.ID, actor, now, now); err != nil {
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, 'static_scan', 'running', $8, $9, $10)
+	`, instID, tenantID, WorkflowBusinessPluginPublish, "plugins.publish", 0, ver.PluginKey, ver.ID, actor, now, now); err != nil {
 		return PluginVersion{}, err
 	}
 
@@ -454,7 +263,7 @@ func (s *Store) AnalyzePackageVersion(ctx context.Context, tenantID, actor, requ
 				PackageSHA256: pkgSHA,
 				TenantID:      tenantID,
 				Complete:      false,
-				Error:         aiErr.Error(),
+				Error:         "analysis_unavailable",
 				AnalyzedAt:    time.Now().UTC().UnixMilli(),
 			}
 		}
@@ -470,7 +279,7 @@ func (s *Store) AnalyzePackageVersion(ctx context.Context, tenantID, actor, requ
 	}
 
 	nextStatus := VersionAnalyzed
-	nextNode := "admin_approval"
+	nextNode := "workflow"
 	wfStatus := "waiting_approval"
 	outcome := "succeeded"
 	if !staticReport.Passed || aiErr != nil || !aiReport.Complete || aiReport.PackageSHA256 != pkgSHA {
@@ -487,8 +296,8 @@ func (s *Store) AnalyzePackageVersion(ctx context.Context, tenantID, actor, requ
 	defer func() { _ = tx.Rollback() }()
 	now := time.Now().UTC().UnixMilli()
 	res, err := tx.Exec(`UPDATE plugin_versions
-        SET status=?,static_report_json=?,ai_report_json=?,updated_at_ms=?,revision=revision+1
-        WHERE id=? AND tenant_id=? AND revision=? AND status=?`,
+        SET status=$1,static_report_json=$2,ai_report_json=$3,updated_at_ms=$4,revision=revision+1
+        WHERE id=$5 AND tenant_id=$6 AND revision=$7 AND status=$8`,
 		nextStatus, marshalJSON(staticReport, "{}"), marshalJSON(aiReport, "{}"), now, versionID, tenantID, ver.Revision, ver.Status)
 	if err != nil {
 		return PluginVersion{}, err
@@ -499,7 +308,7 @@ func (s *Store) AnalyzePackageVersion(ctx context.Context, tenantID, actor, requ
 		return PluginVersion{}, ErrConflict
 	}
 	if ver.WorkflowInstID != "" {
-		_, _ = tx.Exec(`UPDATE workflow_instances SET current_node = ?, status = ?, updated_at_ms = ? WHERE id = ? AND tenant_id = ?`,
+		_, _ = tx.Exec(`UPDATE workflow_instances SET current_node = $1, status = $2, updated_at_ms = $3 WHERE id = $4 AND tenant_id = $5`,
 			nextNode, wfStatus, now, ver.WorkflowInstID, tenantID)
 	}
 	_ = appendAuditTx(tx, tenantID, requestID, actor, "", "package.analyzed", ver.PluginKey, ver.Version, outcome, fmt.Sprintf("static_passed=%v ai_complete=%v risk=%s", staticReport.Passed, aiReport.Complete, aiReport.RiskLevel), now)
@@ -519,7 +328,7 @@ func (s *Store) AnalyzePackageVersion(ctx context.Context, tenantID, actor, requ
 
 // --- P04: Mandatory Admin Version Approval & Atomic Publish ---
 
-func (s *Store) ReviewPackageVersion(tenantID, actor, actorService, requestID, versionID, decision, reviewNote string, actorRoles ...[]string) (PluginVersion, error) {
+func (s *Store) applyPackageDecision(tenantID, actor, actorService, requestID, versionID, decision, reviewNote, flow string, version int) (PluginVersion, error) {
 	if decision != "approved" && decision != "rejected" {
 		return PluginVersion{}, errors.New("decision must be approved or rejected")
 	}
@@ -543,81 +352,27 @@ func (s *Store) ReviewPackageVersion(tenantID, actor, actorService, requestID, v
 	if err != nil {
 		return PluginVersion{}, err
 	}
+	if ver.ReviewedBy == actor && (decision == "approved" && ver.Status == VersionPublished || decision == "rejected" && ver.Status == VersionRejected) {
+		return ver, nil
+	}
+	if flow == "" || version <= 0 {
+		return PluginVersion{}, ErrForbidden
+	}
+	if _, err = tx.Exec("UPDATE workflow_instances SET definition_id=$1,definition_version=$2 WHERE tenant_id=$3 AND id=$4", flow, version, tenantID, ver.WorkflowInstID); err != nil {
+		return PluginVersion{}, err
+	}
 	if ver.Status != VersionAnalyzed {
 		return PluginVersion{}, ErrConflict
 	}
 	if ver.UploadedBy == actor && actor != "" {
 		return PluginVersion{}, errors.New("uploader self-approval is forbidden")
 	}
-	// F01: Enforce designated approvers (BOTH users AND roles) from pinned workflow definition version; missing definition blocks approval!
-	var callerRoles []string
-	if len(actorRoles) > 0 {
-		callerRoles = actorRoles[0]
-	}
-	hasAnyRole := func(allowedRoles []string) bool {
-		for _, want := range allowedRoles {
-			w := strings.TrimSpace(want)
-			if w == "" {
-				continue
-			}
-			for _, got := range callerRoles {
-				if strings.TrimSpace(got) == w {
-					return true
-				}
-			}
-		}
-		return false
-	}
-	if ver.WorkflowInstID != "" {
-		var defID string
-		var defVer int
-		if err := tx.QueryRow(`SELECT definition_id, definition_version FROM workflow_instances WHERE id = ? AND tenant_id = ?`, ver.WorkflowInstID, tenantID).Scan(&defID, &defVer); err != nil || defID == "" {
-			return PluginVersion{}, fmt.Errorf("%w: pinned workflow definition not found for instance %q", ErrForbidden, ver.WorkflowInstID)
-		}
-		var nodesJSON, approverUsersJSON, approverRolesJSON string
-		if err := tx.QueryRow(`SELECT nodes_json, approver_users_json, approver_roles_json FROM workflow_definitions WHERE id = ? AND tenant_id = ? AND version = ?`, defID, tenantID, defVer).Scan(&nodesJSON, &approverUsersJSON, &approverRolesJSON); err != nil {
-			return PluginVersion{}, fmt.Errorf("%w: workflow definition %q v%d not found", ErrForbidden, defID, defVer)
-		}
-		defApproverUsers := unmarshalStringSlice(approverUsersJSON)
-		defApproverRoles := unmarshalStringSlice(approverRolesJSON)
-		if len(defApproverUsers) > 0 || len(defApproverRoles) > 0 {
-			userOK := false
-			for _, a := range defApproverUsers {
-				if strings.TrimSpace(a) == actor {
-					userOK = true
-					break
-				}
-			}
-			roleOK := len(defApproverRoles) > 0 && hasAnyRole(defApproverRoles)
-			if !userOK && !roleOK {
-				return PluginVersion{}, fmt.Errorf("%w: actor %q does not satisfy workflow definition v%d approver_users/approver_roles", ErrForbidden, actor, defVer)
-			}
-		}
-		var nodes []WorkflowNode
-		if json.Unmarshal([]byte(nodesJSON), &nodes) == nil {
-			for _, node := range nodes {
-				if node.Kind == "admin_approval" && (len(node.Approvers) > 0 || len(node.Roles) > 0) {
-					userOK := false
-					for _, a := range node.Approvers {
-						if strings.TrimSpace(a) == actor {
-							userOK = true
-							break
-						}
-					}
-					roleOK := len(node.Roles) > 0 && hasAnyRole(node.Roles)
-					if !userOK && !roleOK {
-						return PluginVersion{}, fmt.Errorf("%w: actor %q is not designated in workflow definition v%d approval node", ErrForbidden, actor, defVer)
-					}
-				}
-			}
-		}
-	}
 	now := time.Now().UTC().UnixMilli()
 
 	if decision == "rejected" {
 		res, err := tx.Exec(`
-			UPDATE plugin_versions SET status = ?, reviewed_by = ?, review_note = ?, updated_at_ms = ?, revision = revision + 1
-			WHERE id = ? AND tenant_id = ? AND status = ?
+			UPDATE plugin_versions SET status = $1, reviewed_by = $2, review_note = $3, updated_at_ms = $4, revision = revision + 1
+			WHERE id = $5 AND tenant_id = $6 AND status = $7
 		`, VersionRejected, actor, reviewNote, now, versionID, tenantID, VersionAnalyzed)
 		if err != nil {
 			return PluginVersion{}, err
@@ -626,9 +381,9 @@ func (s *Store) ReviewPackageVersion(tenantID, actor, actorService, requestID, v
 			return PluginVersion{}, ErrConflict
 		}
 		if ver.WorkflowInstID != "" {
-			_, _ = tx.Exec(`UPDATE workflow_instances SET status = 'rejected', handled_by = ?, decision = 'rejected', decision_note = ?, updated_at_ms = ? WHERE id = ?`,
+			_, _ = tx.Exec(`UPDATE workflow_instances SET status = 'rejected', handled_by = $1, decision = 'rejected', decision_note = $2, updated_at_ms = $3 WHERE id = $4`,
 				actor, reviewNote, now, ver.WorkflowInstID)
-			_, _ = tx.Exec(`INSERT OR IGNORE INTO workflow_notifications (id, tenant_id, instance_id, event_type, recipient, status, attempts, last_sent_at_ms) VALUES (?, ?, ?, 'version.rejected', ?, 'pending', 0, 0)`,
+			_, _ = tx.Exec(`INSERT INTO workflow_notifications (id, tenant_id, instance_id, event_type, recipient, status, attempts, last_sent_at_ms) VALUES ($1, $2, $3, 'version.rejected', $4, 'pending', 0, 0) ON CONFLICT DO NOTHING`,
 				newID("ntf"), tenantID, ver.WorkflowInstID, ver.UploadedBy)
 		}
 		_ = appendAuditTx(tx, tenantID, requestID, actor, actorService, "package.rejected", ver.PluginKey, ver.Version, "succeeded", "version rejected", now)
@@ -664,7 +419,7 @@ func (s *Store) ReviewPackageVersion(tenantID, actor, actorService, requestID, v
 	// P04: Enforce BOTH emergency-revoke block AND catalog revision concurrency (reject stale approvals / silent downgrades!)
 	var existingCatalogStatus string
 	var existingCatalogRev int64
-	if catStatusErr := tx.QueryRow(`SELECT status, revision FROM plugin_catalog_entries WHERE tenant_id = ? AND plugin_key = ?`, tenantID, ver.PluginKey).Scan(&existingCatalogStatus, &existingCatalogRev); catStatusErr == nil {
+	if catStatusErr := tx.QueryRow(`SELECT status, revision FROM plugin_catalog_entries WHERE tenant_id = $1 AND plugin_key = $2`, tenantID, ver.PluginKey).Scan(&existingCatalogStatus, &existingCatalogRev); catStatusErr == nil {
 		if existingCatalogStatus == StatusBlocked || existingCatalogStatus == "revoked" || existingCatalogStatus == "disabled" {
 			return PluginVersion{}, fmt.Errorf("%w: plugin %q is %s and cannot be published until explicitly unblocked", ErrConflict, ver.PluginKey, existingCatalogStatus)
 		}
@@ -678,8 +433,8 @@ func (s *Store) ReviewPackageVersion(tenantID, actor, actorService, requestID, v
 	}
 
 	res, err := tx.Exec(`
-		UPDATE plugin_versions SET status = ?, reviewed_by = ?, review_note = ?, updated_at_ms = ?, revision = revision + 1
-		WHERE id = ? AND tenant_id = ? AND status = ?
+		UPDATE plugin_versions SET status = $1, reviewed_by = $2, review_note = $3, updated_at_ms = $4, revision = revision + 1
+		WHERE id = $5 AND tenant_id = $6 AND status = $7
 	`, VersionPublished, actor, reviewNote, now, versionID, tenantID, VersionAnalyzed)
 	if err != nil {
 		return PluginVersion{}, err
@@ -688,34 +443,38 @@ func (s *Store) ReviewPackageVersion(tenantID, actor, actorService, requestID, v
 		return PluginVersion{}, ErrConflict
 	}
 
+	endpoint := ""
+	if spec := ver.Manifest.Import; spec != nil && spec.MCP != nil {
+		endpoint = spec.MCP.URL
+	}
 	// Atomically promote active version pointer in catalog
 	if _, err := tx.Exec(`
 		INSERT INTO plugin_catalog_entries (
-			tenant_id, plugin_key, kind, source_type, name, description, status, risk_tier,
+			tenant_id, plugin_key, kind, source_type, name, description, endpoint_url, status, risk_tier,
 			active_version, package_sha256, allowed_tools_json, denied_tools_json, tool_digests_json,
 			allowed_roles_json, approved_by, approved_at_ms, updated_at_ms, revision
-		) VALUES (?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?, ?, '[]', '{}', '[]', ?, ?, ?, 1)
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, 'approved', $8, $9, $10, $11, '[]', '{}', '[]', $12, $13, $14, 1)
 		ON CONFLICT(tenant_id, plugin_key) DO UPDATE SET
-			kind=excluded.kind, source_type=excluded.source_type, name=excluded.name,
+			kind=excluded.kind, source_type=excluded.source_type, name=excluded.name,endpoint_url=excluded.endpoint_url,risk_tier=excluded.risk_tier,
 			description=CASE WHEN excluded.description != '' THEN excluded.description ELSE plugin_catalog_entries.description END,
 			status='approved', active_version=excluded.active_version, package_sha256=excluded.package_sha256,
 			allowed_tools_json=excluded.allowed_tools_json, approved_by=excluded.approved_by,
 			approved_at_ms=excluded.approved_at_ms, updated_at_ms=excluded.updated_at_ms,
 			revision=plugin_catalog_entries.revision + 1
-	`, tenantID, ver.PluginKey, ver.Kind, SourceEnterpriseUpload, ver.Manifest.Name, ver.Manifest.Description,
+	`, tenantID, ver.PluginKey, ver.Kind, SourceEnterpriseUpload, ver.Manifest.Name, ver.Manifest.Description, endpoint,
 		ver.AIReport.RiskLevel, ver.Version, ver.PackageSHA256, marshalJSON(ver.Manifest.Tools, "[]"), actor, now, now); err != nil {
 		return PluginVersion{}, err
 	}
 
-	if _, err := tx.Exec(`INSERT INTO plugin_publish_events (id, tenant_id, plugin_key, version, event_type, actor_id, created_at_ms) VALUES (?, ?, ?, ?, 'package.published', ?, ?)`,
+	if _, err := tx.Exec(`INSERT INTO plugin_publish_events (id, tenant_id, plugin_key, version, event_type, actor_id, created_at_ms) VALUES ($1, $2, $3, $4, 'package.published', $5, $6)`,
 		newID("pub"), tenantID, ver.PluginKey, ver.Version, actor, now); err != nil {
 		return PluginVersion{}, err
 	}
 	if ver.WorkflowInstID != "" {
-		_, _ = tx.Exec(`UPDATE workflow_instances SET current_node = 'publish', status = 'approved', handled_by = ?, decision = 'approved', decision_note = ?, updated_at_ms = ? WHERE id = ?`,
+		_, _ = tx.Exec(`UPDATE workflow_instances SET current_node = 'publish', status = 'approved', handled_by = $1, decision = 'approved', decision_note = $2, updated_at_ms = $3 WHERE id = $4`,
 			actor, reviewNote, now, ver.WorkflowInstID)
 		// F02: Insert as 'pending' (attempts=0) — NEVER mark 'sent' before real outbound delivery receipt!
-		_, _ = tx.Exec(`INSERT OR IGNORE INTO workflow_notifications (id, tenant_id, instance_id, event_type, recipient, status, attempts, last_sent_at_ms) VALUES (?, ?, ?, 'version.published', ?, 'pending', 0, 0)`,
+		_, _ = tx.Exec(`INSERT INTO workflow_notifications (id, tenant_id, instance_id, event_type, recipient, status, attempts, last_sent_at_ms) VALUES ($1, $2, $3, 'version.published', $4, 'pending', 0, 0) ON CONFLICT DO NOTHING`,
 			newID("ntf"), tenantID, ver.WorkflowInstID, ver.UploadedBy)
 	}
 	_ = appendAuditTx(tx, tenantID, requestID, actor, actorService, "package.published", ver.PluginKey, ver.Version, "succeeded", "sha256="+ver.PackageSHA256[:16], now)
@@ -747,7 +506,7 @@ func (s *Store) ListEmployeePackages(tenantID string, subject SubjectContext) []
 	out := make([]EmployeePackageItem, 0, len(approved))
 	for _, entry := range approved {
 		updatePolicy := "notify"
-		_ = s.db.QueryRow(`SELECT update_policy FROM plugin_versions WHERE tenant_id = ? AND plugin_key = ? AND version = ?`,
+		_ = s.db.QueryRow(`SELECT update_policy FROM plugin_versions WHERE tenant_id = $1 AND plugin_key = $2 AND version = $3`,
 			tenantID, entry.PluginKey, entry.ActiveVersion).Scan(&updatePolicy)
 		out = append(out, EmployeePackageItem{
 			PluginKey:     entry.PluginKey,
@@ -774,7 +533,7 @@ func (s *Store) DownloadEmployeePackage(tenantID, pluginKey string, subject Subj
 		return nil, EmployeePackageItem{}, ErrNotFound
 	}
 	var pkgPath, pkgSHA, updatePolicy string
-	err = s.db.QueryRow(`SELECT package_path, package_sha256, update_policy FROM plugin_versions WHERE tenant_id = ? AND plugin_key = ? AND version = ? AND status = ?`,
+	err = s.db.QueryRow(`SELECT package_path, package_sha256, update_policy FROM plugin_versions WHERE tenant_id = $1 AND plugin_key = $2 AND version = $3 AND status = $4`,
 		tenantID, pluginKey, entry.ActiveVersion, VersionPublished).Scan(&pkgPath, &pkgSHA, &updatePolicy)
 	if err != nil || pkgPath == "" {
 		return nil, EmployeePackageItem{}, ErrNotFound
@@ -784,7 +543,7 @@ func (s *Store) DownloadEmployeePackage(tenantID, pluginKey string, subject Subj
 		return nil, EmployeePackageItem{}, err
 	}
 	sum := sha256.Sum256(data)
-	if hex.EncodeToString(sum[:]) != pkgSHA {
+	if hex.EncodeToString(sum[:]) != pkgSHA || pkgSHA != entry.PackageSHA256 {
 		return nil, EmployeePackageItem{}, errors.New("package integrity verification failed")
 	}
 	meta := EmployeePackageItem{
@@ -802,12 +561,12 @@ func (s *Store) DownloadEmployeePackage(tenantID, pluginKey string, subject Subj
 }
 
 func invalidatePackageVersions(tx *sql.Tx, tenantID, pluginKey string, now int64) error {
-	if _, err := tx.Exec(`UPDATE workflow_instances SET status='cancelled',updated_at_ms=? WHERE tenant_id=? AND id IN
-     (SELECT workflow_instance_id FROM plugin_versions WHERE tenant_id=? AND plugin_key=? AND status IN (?,?,?))`,
+	if _, err := tx.Exec(`UPDATE workflow_instances SET status='cancelled',updated_at_ms=$1 WHERE tenant_id=$2 AND id IN
+     (SELECT workflow_instance_id FROM plugin_versions WHERE tenant_id=$3 AND plugin_key=$4 AND status IN ($5,$6,$7))`,
 		now, tenantID, tenantID, pluginKey, VersionPendingAnalysis, VersionAnalyzed, VersionAnalysisFailed); err != nil {
 		return err
 	}
-	_, err := tx.Exec(`UPDATE plugin_versions SET status=?,updated_at_ms=?,revision=revision+1 WHERE tenant_id=? AND plugin_key=? AND status IN (?,?,?,?,?)`, VersionRevoked, now, tenantID, pluginKey, VersionPublished, VersionPendingAnalysis, VersionAnalyzed, VersionAnalysisFailed, VersionApproved)
+	_, err := tx.Exec(`UPDATE plugin_versions SET status=$1,updated_at_ms=$2,revision=revision+1 WHERE tenant_id=$3 AND plugin_key=$4 AND status IN ($5,$6,$7,$8,$9)`, VersionRevoked, now, tenantID, pluginKey, VersionPublished, VersionPendingAnalysis, VersionAnalyzed, VersionAnalysisFailed, VersionApproved)
 	return err
 }
 
@@ -818,7 +577,7 @@ func (s *Store) RevokePluginPackage(tenantID, actor, actorService, requestID, pl
 	}
 	defer func() { _ = tx.Rollback() }()
 	now := time.Now().UTC().UnixMilli()
-	_, err = tx.Exec(`UPDATE plugin_catalog_entries SET status = ?, updated_at_ms = ?, revision = revision + 1 WHERE tenant_id = ? AND plugin_key = ?`,
+	_, err = tx.Exec(`UPDATE plugin_catalog_entries SET status = $1, updated_at_ms = $2, revision = revision + 1 WHERE tenant_id = $3 AND plugin_key = $4`,
 		StatusBlocked, now, tenantID, pluginKey)
 	if err != nil {
 		return err
@@ -837,7 +596,7 @@ func (s *Store) GetWorkflowInstance(tenantID, instanceID string) (WorkflowInstan
 	err := s.db.QueryRow(`
 		SELECT id, tenant_id, business_type, definition_id, definition_version, resource_key, resource_version_id,
 		       current_node, status, submitted_by, handled_by, decision, decision_note, retry_count, created_at_ms, updated_at_ms
-		FROM workflow_instances WHERE id = ? AND tenant_id = ?
+		FROM workflow_instances WHERE id = $1 AND tenant_id = $2
 	`, instanceID, tenantID).Scan(
 		&inst.ID, &inst.TenantID, &inst.BusinessType, &inst.DefinitionID, &inst.DefinitionVersion,
 		&inst.ResourceKey, &inst.ResourceVersionID, &inst.CurrentNode, &inst.Status, &inst.SubmittedBy,
@@ -941,7 +700,7 @@ func (s *Store) RetryWorkflowNotification(tenantID, actor, requestID, instanceID
 	}
 
 	var prevAttempts int
-	_ = s.db.QueryRow(`SELECT attempts FROM workflow_notifications WHERE tenant_id = ? AND instance_id = ? AND event_type = ? AND recipient = ?`,
+	_ = s.db.QueryRow(`SELECT attempts FROM workflow_notifications WHERE tenant_id = $1 AND instance_id = $2 AND event_type = $3 AND recipient = $4`,
 		tenantID, instanceID, eventType, recipient).Scan(&prevAttempts)
 	attempt := prevAttempts + 1
 
@@ -965,7 +724,7 @@ func (s *Store) RetryWorkflowNotification(tenantID, actor, requestID, instanceID
 
 	_, err := s.db.Exec(`
 		INSERT INTO workflow_notifications (id, tenant_id, instance_id, event_type, recipient, status, attempts, last_error, last_sent_at_ms)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		ON CONFLICT(tenant_id, instance_id, event_type, recipient) DO UPDATE SET
 			status = excluded.status,
 			attempts = workflow_notifications.attempts + 1,
@@ -978,7 +737,7 @@ func (s *Store) RetryWorkflowNotification(tenantID, actor, requestID, instanceID
 	var n WorkflowNotification
 	err = s.db.QueryRow(`
 		SELECT id, tenant_id, instance_id, event_type, recipient, status, attempts, last_error, last_sent_at_ms
-		FROM workflow_notifications WHERE tenant_id = ? AND instance_id = ? AND event_type = ? AND recipient = ?
+		FROM workflow_notifications WHERE tenant_id = $1 AND instance_id = $2 AND event_type = $3 AND recipient = $4
 	`, tenantID, instanceID, eventType, recipient).Scan(&n.ID, &n.TenantID, &n.InstanceID, &n.EventType, &n.Recipient, &n.Status, &n.Attempts, &n.LastError, &n.LastSentAtMs)
 	if err != nil {
 		return WorkflowNotification{}, err
@@ -1002,21 +761,33 @@ func (s *Store) GetPackageVersion(tenantID, versionID string) (PluginVersion, er
 	return scanPluginVersionTx(tx, tenantID, versionID)
 }
 
-func (s *Store) ListPackageVersions(tenantID, pluginKey string) ([]PluginVersion, error) {
-	where := "tenant_id = ?"
+func (s *Store) ListPackageVersions(tenantID, pluginKey, status string, page, size int) ([]PluginVersion, int, error) {
+	where := "tenant_id = $1"
 	args := []any{tenantID}
 	if pluginKey != "" {
-		where += " AND plugin_key = ?"
+		where += fmt.Sprintf(" AND plugin_key = $%d", len(args)+1)
 		args = append(args, pluginKey)
 	}
+	if status != "" {
+		where += fmt.Sprintf(" AND status = $%d", len(args)+1)
+		args = append(args, status)
+	}
+	var total int
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM plugin_versions WHERE "+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	if size == 0 {
+		size = 100
+	}
+	args = append(args, size, (page-1)*size)
 	rows, err := s.db.Query(`
 		SELECT id, tenant_id, plugin_key, version, kind, source_type, status, update_policy,
 		       package_path, package_sha256, manifest_json, static_report_json, ai_report_json,
 		       uploaded_by, reviewed_by, review_note, workflow_instance_id, created_at_ms, updated_at_ms, revision
-		FROM plugin_versions WHERE `+where+` ORDER BY created_at_ms DESC LIMIT 100
+		FROM plugin_versions WHERE `+where+` ORDER BY created_at_ms DESC,id DESC`+fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(args)-1, len(args))+`
 	`, args...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 	out := make([]PluginVersion, 0)
@@ -1028,7 +799,7 @@ func (s *Store) ListPackageVersions(tenantID, pluginKey string) ([]PluginVersion
 			&v.PackagePath, &v.PackageSHA256, &manifestJSON, &staticJSON, &aiJSON,
 			&v.UploadedBy, &v.ReviewedBy, &v.ReviewNote, &v.WorkflowInstID, &v.CreatedAt, &v.UpdatedAt, &v.Revision,
 		); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		_ = json.Unmarshal([]byte(manifestJSON), &v.Manifest)
 		if strings.TrimSpace(staticJSON) != "" {
@@ -1045,7 +816,7 @@ func (s *Store) ListPackageVersions(tenantID, pluginKey string) ([]PluginVersion
 		}
 		out = append(out, v)
 	}
-	return out, rows.Err()
+	return out, total, rows.Err()
 }
 
 func scanPluginVersionTx(tx *sql.Tx, tenantID, versionID string) (PluginVersion, error) {
@@ -1055,7 +826,7 @@ func scanPluginVersionTx(tx *sql.Tx, tenantID, versionID string) (PluginVersion,
 		SELECT id, tenant_id, plugin_key, version, kind, source_type, status, update_policy,
 		       package_path, package_sha256, manifest_json, static_report_json, ai_report_json,
 		       uploaded_by, reviewed_by, review_note, workflow_instance_id, created_at_ms, updated_at_ms, revision, base_catalog_revision
-		FROM plugin_versions WHERE id = ? AND tenant_id = ?
+		FROM plugin_versions WHERE id = $1 AND tenant_id = $2
 	`, versionID, tenantID).Scan(
 		&v.ID, &v.TenantID, &v.PluginKey, &v.Version, &v.Kind, &v.SourceType, &v.Status, &v.UpdatePolicy,
 		&v.PackagePath, &v.PackageSHA256, &manifestJSON, &staticJSON, &aiJSON,

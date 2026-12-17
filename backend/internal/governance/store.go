@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 const (
@@ -78,24 +78,25 @@ type TenantPolicy struct {
 }
 
 type PluginAccessRequest struct {
-	ID                    string   `json:"id"`
-	TenantID              string   `json:"tenant_id"`
-	RequestedBy           string   `json:"requested_by"`
-	ActorService          string   `json:"actor_service,omitempty"`
-	PluginKey             string   `json:"plugin_key"`
-	Kind                  string   `json:"kind"`
-	Name                  string   `json:"name"`
-	EndpointURL           string   `json:"endpoint_url,omitempty"`
-	Justification         string   `json:"justification"`
-	RequestedCapabilities []string `json:"requested_capabilities,omitempty"`
-	Status                string   `json:"status"` // pending | approved | rejected
-	ReviewedBy            string   `json:"reviewed_by,omitempty"`
-	ReviewNote            string   `json:"review_note,omitempty"`
-	ApprovedTools         []string `json:"approved_tools,omitempty"`
-	TargetRevision        int64    `json:"target_revision,omitempty"`
-	CreatedAt             int64    `json:"created_at"`
-	ReviewedAt            int64    `json:"reviewed_at,omitempty"`
-	Revision              int64    `json:"revision"`
+	Manager, ApplicantName string   `json:"-"`
+	ID                     string   `json:"id"`
+	TenantID               string   `json:"tenant_id"`
+	RequestedBy            string   `json:"requested_by"`
+	ActorService           string   `json:"actor_service,omitempty"`
+	PluginKey              string   `json:"plugin_key"`
+	Kind                   string   `json:"kind"`
+	Name                   string   `json:"name"`
+	EndpointURL            string   `json:"endpoint_url,omitempty"`
+	Justification          string   `json:"justification"`
+	RequestedCapabilities  []string `json:"requested_capabilities,omitempty"`
+	Status                 string   `json:"status"` // pending | approved | rejected
+	ReviewedBy             string   `json:"reviewed_by,omitempty"`
+	ReviewNote             string   `json:"review_note,omitempty"`
+	ApprovedTools          []string `json:"approved_tools,omitempty"`
+	TargetRevision         int64    `json:"target_revision,omitempty"`
+	CreatedAt              int64    `json:"created_at"`
+	ReviewedAt             int64    `json:"reviewed_at,omitempty"`
+	Revision               int64    `json:"revision"`
 }
 
 type AuditEvent struct {
@@ -131,42 +132,24 @@ type ToolEvalResult struct {
 }
 
 type Store struct {
+	deliveries deliveries
 	db         *sql.DB
-	dbPath     string
+
 	packageDir string
 }
 
-func NewStore(filePath string) (*Store, error) {
-	if strings.TrimSpace(filePath) == "" {
-		filePath = ":memory:"
-	} else if strings.HasSuffix(strings.ToLower(filePath), ".json") {
-		filePath = strings.TrimSuffix(filePath, filepath.Ext(filePath)) + ".sqlite"
+func NewStore(dsn, packageDir string) (*Store, error) {
+	if strings.TrimSpace(dsn) == "" || strings.TrimSpace(packageDir) == "" {
+		return nil, errors.New("PostgreSQL DSN and package directory required")
 	}
-
-	packageDir := ""
-	if filePath != ":memory:" {
-		dir := filepath.Dir(filePath)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, fmt.Errorf("create store dir: %w", err)
-		}
-		packageDir = filepath.Join(dir, "packages")
-		if err := os.MkdirAll(packageDir, 0o755); err != nil {
-			return nil, fmt.Errorf("create packages dir: %w", err)
-		}
+	if err := os.MkdirAll(packageDir, 0750); err != nil {
+		return nil, fmt.Errorf("create packages dir: %w", err)
 	}
-
-	dsn := filePath
-	if filePath != ":memory:" {
-		dsn = filePath + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
-	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("pgx", dsn)
 	if err != nil {
-		return nil, fmt.Errorf("open sqlite: %w", err)
+		return nil, errors.New("invalid PostgreSQL configuration")
 	}
-	// SQLite single-writer serialization avoids SQLITE_BUSY under concurrent Go requests
-	db.SetMaxOpenConns(1)
-
-	s := &Store{db: db, dbPath: filePath, packageDir: packageDir}
+	s := &Store{db: db, packageDir: packageDir}
 	if err := s.initSchema(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -183,15 +166,19 @@ func (s *Store) Close() error {
 
 func (s *Store) initSchema() error {
 	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS plugin_installations(
+ tenant_id TEXT NOT NULL,user_id TEXT NOT NULL,plugin_key TEXT NOT NULL,
+ package_sha256 TEXT NOT NULL, tools_json TEXT NOT NULL,
+ PRIMARY KEY(tenant_id,user_id,plugin_key))`,
 		`CREATE TABLE IF NOT EXISTS plugin_tenant_policies (
 			tenant_id TEXT PRIMARY KEY,
-			strict_allowlist INTEGER NOT NULL DEFAULT 1,
-			allow_member_custom_mcp INTEGER NOT NULL DEFAULT 0,
-			require_oauth_for_saas INTEGER NOT NULL DEFAULT 1,
+			strict_allowlist BIGINT NOT NULL DEFAULT 1,
+			allow_member_custom_mcp BIGINT NOT NULL DEFAULT 0,
+			require_oauth_for_saas BIGINT NOT NULL DEFAULT 1,
 			default_tool_mode TEXT NOT NULL DEFAULT 'approved_list',
 			updated_by TEXT NOT NULL DEFAULT '',
-			updated_at_ms INTEGER NOT NULL,
-			revision INTEGER NOT NULL DEFAULT 1
+			updated_at_ms BIGINT NOT NULL,
+			revision BIGINT NOT NULL DEFAULT 1
 		)`,
 		`CREATE TABLE IF NOT EXISTS plugin_catalog_entries (
 			tenant_id TEXT NOT NULL,
@@ -212,11 +199,12 @@ func (s *Store) initSchema() error {
 			tool_digests_json TEXT NOT NULL DEFAULT '{}',
 			allowed_roles_json TEXT NOT NULL DEFAULT '[]',
 			approved_by TEXT NOT NULL DEFAULT '',
-			approved_at_ms INTEGER NOT NULL DEFAULT 0,
-			updated_at_ms INTEGER NOT NULL,
-			revision INTEGER NOT NULL DEFAULT 1,
+			approved_at_ms BIGINT NOT NULL DEFAULT 0,
+			updated_at_ms BIGINT NOT NULL,
+			revision BIGINT NOT NULL DEFAULT 1,
 			PRIMARY KEY (tenant_id, plugin_key)
 		)`,
+		`CREATE TABLE IF NOT EXISTS plugin_workflow_applicants(tenant_id TEXT NOT NULL,resource_id TEXT NOT NULL,manager TEXT NOT NULL,display_name TEXT NOT NULL,PRIMARY KEY(tenant_id,resource_id))`,
 		`CREATE TABLE IF NOT EXISTS plugin_access_requests (
 			id TEXT PRIMARY KEY,
 			tenant_id TEXT NOT NULL,
@@ -232,10 +220,10 @@ func (s *Store) initSchema() error {
 			reviewed_by TEXT NOT NULL DEFAULT '',
 			review_note TEXT NOT NULL DEFAULT '',
 			approved_tools_json TEXT NOT NULL DEFAULT '[]',
-			target_revision INTEGER NOT NULL DEFAULT 0,
-			created_at_ms INTEGER NOT NULL,
-			reviewed_at_ms INTEGER NOT NULL DEFAULT 0,
-			revision INTEGER NOT NULL DEFAULT 1
+			target_revision BIGINT NOT NULL DEFAULT 0,
+			created_at_ms BIGINT NOT NULL,
+			reviewed_at_ms BIGINT NOT NULL DEFAULT 0,
+			revision BIGINT NOT NULL DEFAULT 1
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_plugin_requests_tenant_status ON plugin_access_requests(tenant_id, status, created_at_ms DESC)`,
 		`CREATE TABLE IF NOT EXISTS plugin_auth_rules (
@@ -245,16 +233,16 @@ func (s *Store) initSchema() error {
 			effect TEXT NOT NULL,
 			scope_type TEXT NOT NULL,
 			scope_id TEXT NOT NULL DEFAULT '',
-			include_sub_orgs INTEGER NOT NULL DEFAULT 0,
+			include_sub_orgs BIGINT NOT NULL DEFAULT 0,
 			actions_json TEXT NOT NULL DEFAULT '["use"]',
 			allowed_tools_json TEXT NOT NULL DEFAULT '[]',
 			denied_tools_json TEXT NOT NULL DEFAULT '[]',
-			valid_from_ms INTEGER NOT NULL DEFAULT 0,
-			valid_until_ms INTEGER NOT NULL DEFAULT 0,
+			valid_from_ms BIGINT NOT NULL DEFAULT 0,
+			valid_until_ms BIGINT NOT NULL DEFAULT 0,
 			status TEXT NOT NULL DEFAULT 'active',
 			created_by TEXT NOT NULL DEFAULT '',
-			updated_at_ms INTEGER NOT NULL,
-			revision INTEGER NOT NULL DEFAULT 1
+			updated_at_ms BIGINT NOT NULL,
+			revision BIGINT NOT NULL DEFAULT 1
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_plugin_auth_rules_lookup ON plugin_auth_rules(tenant_id, plugin_key, status)`,
 		`CREATE TABLE IF NOT EXISTS plugin_audit_events (
@@ -268,7 +256,7 @@ func (s *Store) initSchema() error {
 			target_version TEXT NOT NULL DEFAULT '',
 			outcome TEXT NOT NULL DEFAULT 'succeeded',
 			detail TEXT NOT NULL DEFAULT '',
-			created_at_ms INTEGER NOT NULL
+			created_at_ms BIGINT NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_plugin_audit_tenant_time ON plugin_audit_events(tenant_id, created_at_ms DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_plugin_audit_request_id ON plugin_audit_events(tenant_id, request_id)`,
@@ -279,7 +267,7 @@ func (s *Store) initSchema() error {
 			version TEXT NOT NULL DEFAULT '',
 			event_type TEXT NOT NULL,
 			actor_id TEXT NOT NULL,
-			created_at_ms INTEGER NOT NULL
+			created_at_ms BIGINT NOT NULL
 		)`,
 	}
 	for _, stmt := range stmts {
@@ -329,18 +317,17 @@ func unmarshalStringMap(raw string) map[string]string {
 }
 
 func (s *Store) ensureTenantSeededTx(tx *sql.Tx, tenantID string) error {
-	var exists int
-	if err := tx.QueryRow(`SELECT COUNT(1) FROM plugin_tenant_policies WHERE tenant_id = ?`, tenantID).Scan(&exists); err != nil {
+	now := time.Now().UTC().UnixMilli()
+	result, err := tx.Exec(`
+ INSERT INTO plugin_tenant_policies (tenant_id, strict_allowlist, allow_member_custom_mcp, require_oauth_for_saas, default_tool_mode, updated_by, updated_at_ms, revision)
+ VALUES ($1, 1, 0, 1, 'approved_list', 'system', $2, 1)
+ ON CONFLICT (tenant_id) DO NOTHING
+ `, tenantID, now)
+	if err != nil {
 		return err
 	}
-	if exists > 0 {
-		return nil
-	}
-	now := time.Now().UTC().UnixMilli()
-	if _, err := tx.Exec(`
-		INSERT INTO plugin_tenant_policies (tenant_id, strict_allowlist, allow_member_custom_mcp, require_oauth_for_saas, default_tool_mode, updated_by, updated_at_ms, revision)
-		VALUES (?, 1, 0, 1, 'approved_list', 'system', ?, 1)
-	`, tenantID, now); err != nil {
+	inserted, err := result.RowsAffected()
+	if err != nil || inserted == 0 {
 		return err
 	}
 	seeds := []CatalogEntry{
@@ -360,12 +347,11 @@ func (s *Store) ensureTenantSeededTx(tx *sql.Tx, tenantID string) error {
 	}
 	for _, entry := range seeds {
 		if _, err := tx.Exec(`
-			INSERT OR IGNORE INTO plugin_catalog_entries (
+			INSERT INTO plugin_catalog_entries (
 				tenant_id, plugin_key, kind, source_type, name, description, icon_url, endpoint_url, oauth_app_key,
 				status, risk_tier, active_version, package_sha256, allowed_tools_json, denied_tools_json,
 				tool_digests_json, allowed_roles_json, approved_by, approved_at_ms, updated_at_ms, revision
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, entry.TenantID, entry.PluginKey, entry.Kind, entry.SourceType, entry.Name, entry.Description, entry.IconURL,
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) ON CONFLICT DO NOTHING`, entry.TenantID, entry.PluginKey, entry.Kind, entry.SourceType, entry.Name, entry.Description, entry.IconURL,
 			entry.EndpointURL, entry.OAuthAppKey, entry.Status, entry.RiskTier, entry.ActiveVersion, entry.PackageSHA256,
 			marshalJSON(entry.AllowedTools, "[]"), marshalJSON(entry.DeniedTools, "[]"),
 			marshalJSON(entry.ToolDigests, "{}"), marshalJSON(entry.AllowedRoles, "[]"),
@@ -394,7 +380,7 @@ func appendAuditTx(tx *sql.Tx, tenantID, requestID, actor, actorService, action,
 	}
 	_, err := tx.Exec(`
 		INSERT INTO plugin_audit_events (id, tenant_id, request_id, actor_id, actor_service, action, target_key, target_version, outcome, detail, created_at_ms)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 	`, newID("aud"), tenantID, requestID, actor, actorService, action, targetKey, targetVersion, outcome, detail, now)
 	return err
 }
@@ -405,7 +391,7 @@ func (s *Store) GetPolicy(tenantID string) TenantPolicy {
 	var strict, customMCP, oauthSaaS int
 	err := s.db.QueryRow(`
 		SELECT tenant_id, strict_allowlist, allow_member_custom_mcp, require_oauth_for_saas, default_tool_mode, updated_by, updated_at_ms, revision
-		FROM plugin_tenant_policies WHERE tenant_id = ?
+		FROM plugin_tenant_policies WHERE tenant_id = $1
 	`, tenantID).Scan(&p.TenantID, &strict, &customMCP, &oauthSaaS, &p.DefaultToolMode, &p.UpdatedBy, &p.UpdatedAt, &p.Revision)
 	if err != nil {
 		return TenantPolicy{TenantID: tenantID, StrictAllowlist: true, RequireOAuthForSaaS: true, DefaultToolMode: "approved_list", Revision: 1}
@@ -439,17 +425,14 @@ func (s *Store) UpdatePolicy(tenantID, actor, actorService, requestID string, ne
 	if next.RequireOAuthForSaaS {
 		oauthInt = 1
 	}
-	var rev int64
-	_ = tx.QueryRow(`SELECT revision FROM plugin_tenant_policies WHERE tenant_id = ?`, tenantID).Scan(&rev)
 	next.TenantID = tenantID
 	next.UpdatedBy = actor
 	next.UpdatedAt = now
-	next.Revision = rev + 1
-	if _, err := tx.Exec(`
+	if err := tx.QueryRow(`
 		UPDATE plugin_tenant_policies
-		SET strict_allowlist = ?, allow_member_custom_mcp = ?, require_oauth_for_saas = ?, default_tool_mode = ?, updated_by = ?, updated_at_ms = ?, revision = ?
-		WHERE tenant_id = ?
-	`, strictInt, customInt, oauthInt, next.DefaultToolMode, actor, now, next.Revision, tenantID); err != nil {
+		SET strict_allowlist = $1, allow_member_custom_mcp = $2, require_oauth_for_saas = $3, default_tool_mode = $4, updated_by = $5, updated_at_ms = $6, revision = revision + 1
+		WHERE tenant_id = $7 RETURNING revision
+	`, strictInt, customInt, oauthInt, next.DefaultToolMode, actor, now, tenantID).Scan(&next.Revision); err != nil {
 		return TenantPolicy{}, err
 	}
 	detail := fmt.Sprintf("strict=%v custom_mcp=%v oauth_saas=%v mode=%s", next.StrictAllowlist, next.AllowMemberCustomMCP, next.RequireOAuthForSaaS, next.DefaultToolMode)
@@ -485,7 +468,7 @@ func (s *Store) GetCatalogEntry(tenantID, pluginKey string) (*CatalogEntry, erro
 		SELECT tenant_id, plugin_key, kind, source_type, name, description, icon_url, endpoint_url, oauth_app_key,
 		       status, risk_tier, active_version, package_sha256, allowed_tools_json, denied_tools_json,
 		       tool_digests_json, allowed_roles_json, approved_by, approved_at_ms, updated_at_ms, revision
-		FROM plugin_catalog_entries WHERE tenant_id = ? AND plugin_key = ?
+		FROM plugin_catalog_entries WHERE tenant_id = $1 AND plugin_key = $2
 	`, tenantID, strings.TrimSpace(pluginKey))
 	e, err := scanCatalogEntry(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -501,20 +484,20 @@ func (s *Store) ListCatalogPaged(tenantID string, onlyApproved bool, kind, searc
 	if err := s.ensureSeeded(tenantID); err != nil {
 		return nil, 0, err
 	}
-	where := []string{"tenant_id = ?"}
+	where := []string{"tenant_id = $1"}
 	args := []any{tenantID}
 	if onlyApproved {
-		where = append(where, "status = ?")
+		where = append(where, fmt.Sprintf("status = $%d", len(args)+1))
 		args = append(args, StatusApproved)
 	}
 	if kind = strings.TrimSpace(kind); kind != "" && kind != "all" {
-		where = append(where, "kind = ?")
+		where = append(where, fmt.Sprintf("kind = $%d", len(args)+1))
 		args = append(args, kind)
 	}
 	if search = strings.TrimSpace(search); search != "" {
 		like := "%" + strings.ToLower(search) + "%"
-		where = append(where, "(LOWER(plugin_key) LIKE ? OR LOWER(name) LIKE ? OR LOWER(description) LIKE ?)")
-		args = append(args, like, like, like)
+		where = append(where, fmt.Sprintf("(LOWER(plugin_key) LIKE $%[1]d OR LOWER(name) LIKE $%[1]d OR LOWER(description) LIKE $%[1]d)", len(args)+1))
+		args = append(args, like)
 	}
 	whereSQL := strings.Join(where, " AND ")
 
@@ -532,7 +515,7 @@ func (s *Store) ListCatalogPaged(tenantID string, onlyApproved bool, kind, searc
 		if page < 1 {
 			page = 1
 		}
-		querySQL += ` LIMIT ? OFFSET ?`
+		querySQL += fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(queryArgs)+1, len(queryArgs)+2)
 		queryArgs = append(queryArgs, pageSize, (page-1)*pageSize)
 	}
 	rows, err := s.db.Query(querySQL, queryArgs...)
@@ -592,7 +575,7 @@ func (s *Store) UpsertCatalogEntry(tenantID, actor, actorService, requestID stri
 	var prevRev int64
 	var prevApprovedBy string
 	var prevApprovedAt int64
-	err = tx.QueryRow(`SELECT revision, approved_by, approved_at_ms FROM plugin_catalog_entries WHERE tenant_id = ? AND plugin_key = ?`, tenantID, entry.PluginKey).
+	err = tx.QueryRow(`SELECT revision, approved_by, approved_at_ms FROM plugin_catalog_entries WHERE tenant_id = $1 AND plugin_key = $2`, tenantID, entry.PluginKey).
 		Scan(&prevRev, &prevApprovedBy, &prevApprovedAt)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return CatalogEntry{}, err
@@ -612,7 +595,7 @@ func (s *Store) UpsertCatalogEntry(tenantID, actor, actorService, requestID stri
 			tenant_id, plugin_key, kind, source_type, name, description, icon_url, endpoint_url, oauth_app_key,
 			status, risk_tier, active_version, package_sha256, allowed_tools_json, denied_tools_json,
 			tool_digests_json, allowed_roles_json, approved_by, approved_at_ms, updated_at_ms, revision
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
 		ON CONFLICT(tenant_id, plugin_key) DO UPDATE SET
 			kind=excluded.kind, source_type=excluded.source_type, name=excluded.name, description=excluded.description,
 			icon_url=excluded.icon_url, endpoint_url=excluded.endpoint_url, oauth_app_key=excluded.oauth_app_key,
@@ -632,7 +615,7 @@ func (s *Store) UpsertCatalogEntry(tenantID, actor, actorService, requestID stri
 		return CatalogEntry{}, err
 	}
 	if entry.Status == StatusApproved {
-		_, _ = tx.Exec(`INSERT INTO plugin_publish_events (id, tenant_id, plugin_key, version, event_type, actor_id, created_at_ms) VALUES (?, ?, ?, ?, 'catalog.published', ?, ?)`,
+		_, _ = tx.Exec(`INSERT INTO plugin_publish_events (id, tenant_id, plugin_key, version, event_type, actor_id, created_at_ms) VALUES ($1, $2, $3, $4, 'catalog.published', $5, $6)`,
 			newID("pub"), tenantID, entry.PluginKey, entry.ActiveVersion, actor, now)
 	}
 	if err := tx.Commit(); err != nil {
@@ -648,7 +631,7 @@ func (s *Store) DeleteCatalogEntry(tenantID, actor, actorService, requestID, plu
 	}
 	defer func() { _ = tx.Rollback() }()
 	now := time.Now().UTC().UnixMilli()
-	res, err := tx.Exec(`DELETE FROM plugin_catalog_entries WHERE tenant_id = ? AND plugin_key = ?`, tenantID, pluginKey)
+	res, err := tx.Exec(`DELETE FROM plugin_catalog_entries WHERE tenant_id = $1 AND plugin_key = $2`, tenantID, pluginKey)
 	if err != nil {
 		return err
 	}
@@ -659,10 +642,10 @@ func (s *Store) DeleteCatalogEntry(tenantID, actor, actorService, requestID, plu
 	}
 	// End this catalog entry's lifetime. A new entry under the same key must
 	// never inherit pending decisions, open workflows or old access grants.
-	if _, err = tx.Exec(`UPDATE plugin_access_requests SET status='cancelled', review_note='catalog deleted', reviewed_at_ms=?,revision=revision+1 WHERE tenant_id=? AND plugin_key=? AND status='pending'`, now, tenantID, pluginKey); err != nil {
+	if _, err = tx.Exec(`UPDATE plugin_access_requests SET status='cancelled', review_note='catalog deleted', reviewed_at_ms=$1,revision=revision+1 WHERE tenant_id=$2 AND plugin_key=$3 AND status='pending'`, now, tenantID, pluginKey); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`DELETE FROM plugin_auth_rules WHERE tenant_id=? AND plugin_key=?`, tenantID, pluginKey); err != nil {
+	if _, err = tx.Exec(`DELETE FROM plugin_auth_rules WHERE tenant_id=$1 AND plugin_key=$2`, tenantID, pluginKey); err != nil {
 		return err
 	}
 	if err = invalidatePackageVersions(tx, tenantID, pluginKey, now); err != nil {
@@ -708,18 +691,21 @@ func (s *Store) CreateRequest(tenantID, requestedBy, actorService, requestID str
 	}
 	req.PluginKey = strings.TrimSpace(req.PluginKey)
 	req.TargetRevision = 0
-	err = tx.QueryRow(`SELECT revision FROM plugin_catalog_entries WHERE tenant_id=? AND plugin_key=?`, tenantID, req.PluginKey).Scan(&req.TargetRevision)
+	err = tx.QueryRow(`SELECT revision FROM plugin_catalog_entries WHERE tenant_id=$1 AND plugin_key=$2`, tenantID, req.PluginKey).Scan(&req.TargetRevision)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return PluginAccessRequest{}, err
 	}
 	req.Status = "pending"
 	req.CreatedAt = now
 	req.Revision = 1
+	if _, err := tx.Exec("INSERT INTO plugin_workflow_applicants VALUES($1,$2,$3,$4)", tenantID, req.ID, req.Manager, req.ApplicantName); err != nil {
+		return PluginAccessRequest{}, err
+	}
 	if _, err := tx.Exec(`
 		INSERT INTO plugin_access_requests (
 			id, tenant_id, requested_by, actor_service, plugin_key, kind, name, endpoint_url,
 			justification, requested_capabilities_json, status, created_at_ms, revision, target_revision
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, 1, ?)
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', $11, 1, $12)
 	`, req.ID, req.TenantID, req.RequestedBy, req.ActorService, req.PluginKey, req.Kind, req.Name,
 		req.EndpointURL, req.Justification, marshalJSON(req.RequestedCapabilities, "[]"), now, req.TargetRevision); err != nil {
 		return PluginAccessRequest{}, err
@@ -739,14 +725,14 @@ func (s *Store) ListRequestsPaged(tenantID, onlyForUser, statusFilter string, pa
 	if err := s.ensureSeeded(tenantID); err != nil {
 		return nil, 0, err
 	}
-	where := []string{"tenant_id = ?"}
+	where := []string{"tenant_id = $1"}
 	args := []any{tenantID}
 	if onlyForUser != "" {
-		where = append(where, "requested_by = ?")
+		where = append(where, fmt.Sprintf("requested_by = $%d", len(args)+1))
 		args = append(args, onlyForUser)
 	}
 	if statusFilter != "" && statusFilter != "all" {
-		where = append(where, "status = ?")
+		where = append(where, fmt.Sprintf("status = $%d", len(args)+1))
 		args = append(args, statusFilter)
 	}
 	whereSQL := strings.Join(where, " AND ")
@@ -764,7 +750,7 @@ func (s *Store) ListRequestsPaged(tenantID, onlyForUser, statusFilter string, pa
 		if page < 1 {
 			page = 1
 		}
-		querySQL += ` LIMIT ? OFFSET ?`
+		querySQL += fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(queryArgs)+1, len(queryArgs)+2)
 		queryArgs = append(queryArgs, pageSize, (page-1)*pageSize)
 	}
 	rows, err := s.db.Query(querySQL, queryArgs...)
@@ -836,7 +822,7 @@ func (s *Store) ReviewRequest(
 		SELECT id, tenant_id, requested_by, actor_service, plugin_key, kind, name, endpoint_url,
 		       justification, requested_capabilities_json, status, reviewed_by, review_note,
 		       approved_tools_json, target_revision, created_at_ms, reviewed_at_ms, revision
-		FROM plugin_access_requests WHERE id = ? AND tenant_id = ?
+		FROM plugin_access_requests WHERE id = $1 AND tenant_id = $2
 	`, reqID, tenantID).Scan(
 		&req.ID, &req.TenantID, &req.RequestedBy, &req.ActorService, &req.PluginKey, &req.Kind, &req.Name, &req.EndpointURL,
 		&req.Justification, &reqCapsJSON, &req.Status, &req.ReviewedBy, &req.ReviewNote, &appToolsJSON,
@@ -848,6 +834,9 @@ func (s *Store) ReviewRequest(
 	if err != nil {
 		return PluginAccessRequest{}, err
 	}
+	if req.Status == decision && req.ReviewedBy == actor {
+		return req, nil
+	}
 	if req.Status != "pending" || (decision == "approved" && expectedCatalogRevision != req.TargetRevision) {
 		return PluginAccessRequest{}, ErrConflict
 	}
@@ -858,8 +847,8 @@ func (s *Store) ReviewRequest(
 	now := time.Now().UTC().UnixMilli()
 	res, err := tx.Exec(`
 		UPDATE plugin_access_requests
-		SET status = ?, reviewed_by = ?, review_note = ?, approved_tools_json = ?, reviewed_at_ms = ?, revision = revision + 1
-		WHERE id = ? AND tenant_id = ? AND status = 'pending'
+		SET status = $1, reviewed_by = $2, review_note = $3, approved_tools_json = $4, reviewed_at_ms = $5, revision = revision + 1
+		WHERE id = $6 AND tenant_id = $7 AND status = 'pending'
 	`, decision, actor, note, marshalJSON(cleanTools, "[]"), now, reqID, tenantID)
 	if err != nil {
 		return PluginAccessRequest{}, err
@@ -873,7 +862,7 @@ func (s *Store) ReviewRequest(
 		// Check whether catalog entry already exists
 		var existingRev int64
 		var existingDeniedJSON string
-		catErr := tx.QueryRow(`SELECT revision, denied_tools_json FROM plugin_catalog_entries WHERE tenant_id = ? AND plugin_key = ?`, tenantID, req.PluginKey).
+		catErr := tx.QueryRow(`SELECT revision, denied_tools_json FROM plugin_catalog_entries WHERE tenant_id = $1 AND plugin_key = $2`, tenantID, req.PluginKey).
 			Scan(&existingRev, &existingDeniedJSON)
 		if errors.Is(catErr, sql.ErrNoRows) {
 			// P01: If caller expected an existing catalog revision (>0) but the entry was deleted, MUST return ErrConflict (do NOT resurrect deleted entry!)
@@ -886,7 +875,7 @@ func (s *Store) ReviewRequest(
 					tenant_id, plugin_key, kind, source_type, name, description, icon_url, endpoint_url, oauth_app_key,
 					status, risk_tier, active_version, package_sha256, allowed_tools_json, denied_tools_json,
 					tool_digests_json, allowed_roles_json, approved_by, approved_at_ms, updated_at_ms, revision
-				) VALUES (?, ?, ?, ?, ?, '', '', ?, '', ?, ?, '1.0.0', '', ?, '[]', '{}', '[]', ?, ?, ?, 1)
+				) VALUES ($1, $2, $3, $4, $5, '', '', $6, '', $7, $8, '1.0.0', '', $9, '[]', '{}', '[]', $10, $11, $12, 1)
 			`, tenantID, req.PluginKey, req.Kind, SourceRequestApproved, req.Name, req.EndpointURL,
 				StatusApproved, RiskMedium, marshalJSON(cleanTools, "[]"), actor, now, now); err != nil {
 				return PluginAccessRequest{}, err
@@ -914,13 +903,13 @@ func (s *Store) ReviewRequest(
 				id, tenant_id, plugin_key, effect, scope_type, scope_id, include_sub_orgs,
 				actions_json, allowed_tools_json, denied_tools_json, valid_from_ms, valid_until_ms,
 				status, created_by, updated_at_ms, revision
-			) VALUES (?, ?, ?, 'allow', 'user', ?, 0, '["use","read"]', ?, '[]', 0, 0, 'active', ?, ?, 1)
+			) VALUES ($1, $2, $3, 'allow', 'user', $4, 0, '["use","read"]', $5, '[]', 0, 0, 'active', $6, $7, 1)
 		`, ruleID, tenantID, req.PluginKey, req.RequestedBy, marshalJSON(cleanTools, "[]"), actor, now); err != nil {
 			return PluginAccessRequest{}, err
 		}
 		if _, err := tx.Exec(`
 			INSERT INTO plugin_publish_events (id, tenant_id, plugin_key, version, event_type, actor_id, created_at_ms)
-			VALUES (?, ?, ?, '1.0.0', 'request.approved', ?, ?)
+			VALUES ($1, $2, $3, '1.0.0', 'request.approved', $4, $5)
 		`, newID("pub"), tenantID, req.PluginKey, actor, now); err != nil {
 			return PluginAccessRequest{}, err
 		}
@@ -978,7 +967,7 @@ func (s *Store) UpsertAuthRule(tenantID, actor, actorService, requestID string, 
 		rule.Revision = 1
 	} else {
 		var prevRev int64
-		_ = tx.QueryRow(`SELECT revision FROM plugin_auth_rules WHERE id = ? AND tenant_id = ?`, rule.ID, tenantID).Scan(&prevRev)
+		_ = tx.QueryRow(`SELECT revision FROM plugin_auth_rules WHERE id = $1 AND tenant_id = $2`, rule.ID, tenantID).Scan(&prevRev)
 		rule.Revision = prevRev + 1
 	}
 	rule.TenantID = tenantID
@@ -993,7 +982,7 @@ func (s *Store) UpsertAuthRule(tenantID, actor, actorService, requestID string, 
 			id, tenant_id, plugin_key, effect, scope_type, scope_id, include_sub_orgs,
 			actions_json, allowed_tools_json, denied_tools_json, valid_from_ms, valid_until_ms,
 			status, created_by, updated_at_ms, revision
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 		ON CONFLICT(id) DO UPDATE SET
 			effect=excluded.effect, scope_type=excluded.scope_type, scope_id=excluded.scope_id,
 			include_sub_orgs=excluded.include_sub_orgs, actions_json=excluded.actions_json,
@@ -1022,8 +1011,8 @@ func (s *Store) DeleteAuthRule(tenantID, actor, actorService, requestID, ruleID 
 	defer func() { _ = tx.Rollback() }()
 	now := time.Now().UTC().UnixMilli()
 	var pluginKey string
-	_ = tx.QueryRow(`SELECT plugin_key FROM plugin_auth_rules WHERE id = ? AND tenant_id = ?`, ruleID, tenantID).Scan(&pluginKey)
-	if _, err := tx.Exec(`DELETE FROM plugin_auth_rules WHERE id = ? AND tenant_id = ?`, ruleID, tenantID); err != nil {
+	_ = tx.QueryRow(`SELECT plugin_key FROM plugin_auth_rules WHERE id = $1 AND tenant_id = $2`, ruleID, tenantID).Scan(&pluginKey)
+	if _, err := tx.Exec(`DELETE FROM plugin_auth_rules WHERE id = $1 AND tenant_id = $2`, ruleID, tenantID); err != nil {
 		return err
 	}
 	if err := appendAuditTx(tx, tenantID, requestID, actor, actorService, "auth_rule.deleted", pluginKey, "", "succeeded", "rule="+ruleID, now); err != nil {
@@ -1033,10 +1022,10 @@ func (s *Store) DeleteAuthRule(tenantID, actor, actorService, requestID, ruleID 
 }
 
 func (s *Store) ListAuthRules(tenantID, pluginKey string) ([]AuthRule, error) {
-	where := "tenant_id = ?"
+	where := "tenant_id = $1"
 	args := []any{tenantID}
 	if strings.TrimSpace(pluginKey) != "" {
-		where += " AND plugin_key = ?"
+		where += fmt.Sprintf(" AND plugin_key = $%d", len(args)+1)
 		args = append(args, strings.TrimSpace(pluginKey))
 	}
 	rows, err := s.db.Query(`
@@ -1116,30 +1105,30 @@ func (s *Store) EvaluateToolForSubject(tenantID, pluginKey, action, toolName str
 }
 
 func (s *Store) ListAuditPaged(tenantID string, filter AuditFilter, page, pageSize int) ([]AuditEvent, int, error) {
-	where := []string{"tenant_id = ?"}
+	where := []string{"tenant_id = $1"}
 	args := []any{tenantID}
 	if filter.Actor != "" {
-		where = append(where, "actor_id = ?")
+		where = append(where, fmt.Sprintf("actor_id = $%d", len(args)+1))
 		args = append(args, filter.Actor)
 	}
 	if filter.TargetKey != "" {
-		where = append(where, "target_key = ?")
+		where = append(where, fmt.Sprintf("target_key = $%d", len(args)+1))
 		args = append(args, filter.TargetKey)
 	}
 	if filter.RequestID != "" {
-		where = append(where, "request_id = ?")
+		where = append(where, fmt.Sprintf("request_id = $%d", len(args)+1))
 		args = append(args, filter.RequestID)
 	}
 	if filter.Action != "" {
-		where = append(where, "action = ?")
+		where = append(where, fmt.Sprintf("action = $%d", len(args)+1))
 		args = append(args, filter.Action)
 	}
 	if filter.SinceMs > 0 {
-		where = append(where, "created_at_ms >= ?")
+		where = append(where, fmt.Sprintf("created_at_ms >= $%d", len(args)+1))
 		args = append(args, filter.SinceMs)
 	}
 	if filter.UntilMs > 0 {
-		where = append(where, "created_at_ms <= ?")
+		where = append(where, fmt.Sprintf("created_at_ms <= $%d", len(args)+1))
 		args = append(args, filter.UntilMs)
 	}
 	whereSQL := strings.Join(where, " AND ")
@@ -1155,7 +1144,7 @@ func (s *Store) ListAuditPaged(tenantID string, filter AuditFilter, page, pageSi
 		if page < 1 {
 			page = 1
 		}
-		querySQL += ` LIMIT ? OFFSET ?`
+		querySQL += fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(queryArgs)+1, len(queryArgs)+2)
 		queryArgs = append(queryArgs, pageSize, (page-1)*pageSize)
 	}
 	rows, err := s.db.Query(querySQL, queryArgs...)

@@ -3,12 +3,11 @@ package governance
 import (
 	"context"
 	"crypto/subtle"
-	"encoding/json"
 	"errors"
+	sdk "github.com/domainry/domainry-identity-sdk"
 	"net/http"
-	"os"
+
 	"strings"
-	"time"
 )
 
 const (
@@ -29,15 +28,16 @@ var (
 
 // CallerIdentity represents a cryptographically or service-verified caller.
 type CallerIdentity struct {
-	TenantID              string
-	UserID                string
-	ActorService          string // non-empty for delegated service calls
-	AuthorizationRevision string
-	OrgIDs                []string
-	AncestorOrgIDs        []string
-	Roles                 []string
-	Capabilities          map[string]struct{}
-	IsService             bool
+	Manager, ApplicantName string
+	TenantID               string
+	UserID                 string
+	ActorService           string // non-empty for delegated service calls
+	AuthorizationRevision  string
+	OrgIDs                 []string
+	AncestorOrgIDs         []string
+	Roles                  []string
+	Capabilities           map[string]struct{}
+	IsService              bool
 }
 
 func (c CallerIdentity) HasCapability(cap string) bool {
@@ -76,29 +76,9 @@ type IdentityVerifier interface {
 	Authenticate(ctx context.Context, r *http.Request) (CallerIdentity, error)
 }
 
-// PraxisIdentityVerifier verifies Bearer tokens against praxis-identity introspection
-// and verifies internal service-to-service tokens for delegated runtime enforcement.
 type PraxisIdentityVerifier struct {
-	IdentityIntrospectURL string
-	ServiceToken          string
-	Audience              string
-	HTTPClient            *http.Client
-}
-
-func NewPraxisIdentityVerifierFromEnv() *PraxisIdentityVerifier {
-	introspect := strings.TrimRight(strings.TrimSpace(os.Getenv("PRAXIS_IDENTITY_URL")), "/")
-	if introspect != "" {
-		introspect += "/api/identity/v1/session/introspect"
-	}
-	if custom := strings.TrimSpace(os.Getenv("PRAXIS_IDENTITY_INTROSPECT_URL")); custom != "" {
-		introspect = custom
-	}
-	return &PraxisIdentityVerifier{
-		IdentityIntrospectURL: introspect,
-		ServiceToken:          strings.TrimSpace(os.Getenv("PRAXIS_PLUGINS_SERVICE_TOKEN")),
-		Audience:              PluginsAudience,
-		HTTPClient:            &http.Client{Timeout: 5 * time.Second},
-	}
+	ServiceToken  string
+	Authenticator sdk.PrincipalAuthenticator
 }
 
 func (v *PraxisIdentityVerifier) Authenticate(ctx context.Context, r *http.Request) (CallerIdentity, error) {
@@ -134,108 +114,39 @@ func (v *PraxisIdentityVerifier) Authenticate(ctx context.Context, r *http.Reque
 		}, nil
 	}
 
-	// 2. Check Authorization: Bearer <token> via Identity introspection
-	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
-	if !strings.HasPrefix(authHeader, "Bearer ") {
+	raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || raw == "" || v.Authenticator == nil {
 		return CallerIdentity{}, ErrUnauthenticated
 	}
-	rawToken := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
-	if rawToken == "" || v.IdentityIntrospectURL == "" {
+	principal, err := v.Authenticator.Authenticate(ctx, raw)
+	if err != nil || !principal.Known || principal.TenantID == "" || principal.UserID == "" || principal.MustChangePassword {
 		return CallerIdentity{}, ErrUnauthenticated
 	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.IdentityIntrospectURL, nil)
-	if err != nil {
-		return CallerIdentity{}, ErrUnauthenticated
-	}
-	req.Header.Set("Authorization", "Bearer "+rawToken)
-	req.Header.Set("Accept", "application/json")
-	client := v.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Second}
-	}
-	resp, err := client.Do(req)
-	if err != nil || resp.StatusCode != http.StatusOK {
-		if resp != nil {
-			_ = resp.Body.Close()
-		}
-		return CallerIdentity{}, ErrUnauthenticated
-	}
-	defer resp.Body.Close()
-
-	var payload struct {
-		Active                bool     `json:"active"`
-		TenantID              string   `json:"tenant_id"`
-		UserID                string   `json:"user_id"`
-		Subject               string   `json:"sub"`
-		Audience              string   `json:"aud"`
-		AuthorizationRevision string   `json:"authorization_revision"`
-		OrgIDs                []string `json:"org_ids"`
-		AncestorOrgIDs        []string `json:"ancestor_org_ids"`
-		Roles                 []string `json:"roles"`
-		Permissions           []string `json:"permissions"`
-		Capabilities          []string `json:"capabilities"`
-		ActorService          string   `json:"actor_service"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil || !payload.Active {
-		return CallerIdentity{}, ErrUnauthenticated
-	}
-	tenant := strings.TrimSpace(payload.TenantID)
-	userID := strings.TrimSpace(payload.UserID)
-	if userID == "" {
-		userID = strings.TrimSpace(payload.Subject)
-	}
-	if tenant == "" || userID == "" {
-		return CallerIdentity{}, ErrUnauthenticated
-	}
-	if payload.Audience != "" && v.Audience != "" && payload.Audience != v.Audience {
-		return CallerIdentity{}, ErrForbidden
-	}
-	// Reject forged tenant header or query mismatch
-	if hTenant := strings.TrimSpace(r.Header.Get("X-Praxis-Tenant-ID")); hTenant != "" && hTenant != tenant {
-		return CallerIdentity{}, ErrCrossTenant
-	}
-	if qTenant := strings.TrimSpace(r.URL.Query().Get("tenant_id")); qTenant != "" && qTenant != tenant {
-		return CallerIdentity{}, ErrCrossTenant
-	}
-
-	caps := make(map[string]struct{}, len(payload.Permissions)+len(payload.Capabilities)+2)
-	for _, p := range payload.Permissions {
-		caps[strings.TrimSpace(p)] = struct{}{}
-	}
-	for _, p := range payload.Capabilities {
-		caps[strings.TrimSpace(p)] = struct{}{}
-	}
-	// Map enterprise administrator roles to plugin governance capabilities if explicit granular permissions were not emitted
-	for _, role := range payload.Roles {
-		switch strings.ToLower(strings.TrimSpace(role)) {
-		case "praxis_tenant_administrator", "system_administrator", "admin", "tenant_admin", "security_admin":
-			caps[CapCatalogRead] = struct{}{}
-			caps[CapRequestCreate] = struct{}{}
-			caps[CapRequestReview] = struct{}{}
-			caps[CapCatalogPublish] = struct{}{}
-			caps[CapPolicyManage] = struct{}{}
-			caps[CapAuditRead] = struct{}{}
-		default:
-			caps[CapCatalogRead] = struct{}{}
-			caps[CapRequestCreate] = struct{}{}
+	return pluginPrincipal(principal, r)
+}
+func pluginPrincipal(p sdk.Principal, r *http.Request) (CallerIdentity, error) {
+	for _, tenant := range []string{r.Header.Get("X-Praxis-Tenant-ID"), r.URL.Query().Get("tenant_id")} {
+		if tenant != "" && tenant != p.TenantID {
+			return CallerIdentity{}, ErrCrossTenant
 		}
 	}
-	if len(caps) == 0 {
-		caps[CapCatalogRead] = struct{}{}
-		caps[CapRequestCreate] = struct{}{}
+	c := CallerIdentity{Manager: p.User.ManagerUserID, ApplicantName: p.User.Name, TenantID: p.TenantID, UserID: p.UserID, AuthorizationRevision: p.AuthorizationRevision, Capabilities: map[string]struct{}{CapCatalogRead: {}, CapRequestCreate: {}}}
+	if p.OrgID != "" {
+		c.OrgIDs = []string{p.OrgID}
 	}
-
-	return CallerIdentity{
-		TenantID:              tenant,
-		UserID:                userID,
-		ActorService:          strings.TrimSpace(payload.ActorService),
-		AuthorizationRevision: strings.TrimSpace(payload.AuthorizationRevision),
-		OrgIDs:                payload.OrgIDs,
-		AncestorOrgIDs:        payload.AncestorOrgIDs,
-		Roles:                 payload.Roles,
-		Capabilities:          caps,
-	}, nil
+	admin := false
+	for _, role := range p.Roles {
+		c.Roles = append(c.Roles, role.Key)
+		if role.Key == "praxis_tenant_administrator" {
+			admin = true
+		}
+	}
+	for _, cap := range []string{CapCatalogPublish, CapRequestReview, CapPolicyManage, CapAuditRead} {
+		if admin || p.HasPermission(cap) {
+			c.Capabilities[cap] = struct{}{}
+		}
+	}
+	return c, nil
 }
 
 func splitCSVHeader(raw string) []string {

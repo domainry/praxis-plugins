@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 func parsePageParams(r *http.Request) (int, int) {
@@ -62,14 +63,7 @@ func requestIDFromRequest(r *http.Request) string {
 	return ""
 }
 
-func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
-	var auth IdentityVerifier
-	if len(verifier) > 0 && verifier[0] != nil {
-		auth = verifier[0]
-	} else {
-		auth = NewPraxisIdentityVerifierFromEnv()
-	}
-
+func NewHandler(store *Store, auth IdentityVerifier) http.Handler {
 	requireAuth := func(requiredCaps ...string) func(func(http.ResponseWriter, *http.Request, CallerIdentity)) http.HandlerFunc {
 		return func(next func(http.ResponseWriter, *http.Request, CallerIdentity)) http.HandlerFunc {
 			return func(w http.ResponseWriter, r *http.Request) {
@@ -88,9 +82,11 @@ func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
 	}
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /internal/workflow/v1", workflowEndpoint(store.workflow))
+	mux.HandleFunc("POST /internal/plugins/v1/redeem", store.redeemDelivery)
 
 	// A01: Console browser session exchange, refresh, callback, and logout proxy
-	NewBrowserAuthProxyFromEnv().Register(mux)
+	mux.HandleFunc("GET "+BrowserAuthBasePath+"/callback", handleCallback)
 
 	mux.HandleFunc("GET /live", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "service": "praxis-plugins"})
@@ -106,25 +102,34 @@ func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
 		kind := r.URL.Query().Get("kind")
 		search := r.URL.Query().Get("q")
 		page, size := parsePageParams(r)
-		items, total, err := store.ListCatalogPaged(caller.TenantID, onlyApproved, kind, search, page, size)
+		querySize := size
+		if onlyApproved {
+			querySize = 0
+		} // Apply personal grants before pagination.
+		items, total, err := store.ListCatalogPaged(caller.TenantID, onlyApproved, kind, search, page, querySize)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		if !isAdmin {
-			allowed := store.ListApprovedCatalogForSubject(caller.TenantID, caller.SubjectContext())
-			allowedSet := make(map[string]struct{}, len(allowed))
-			for _, e := range allowed {
-				allowedSet[e.PluginKey] = struct{}{}
+		if onlyApproved {
+			workspace, err := store.workspaceCatalog(r.Context(), caller, items)
+			if err != nil {
+				writeJSON(w, 500, map[string]string{"error": "无法读取个人安装记录"})
+				return
 			}
-			filtered := make([]CatalogEntry, 0, len(items))
-			for _, e := range items {
-				if _, ok := allowedSet[e.PluginKey]; ok {
-					filtered = append(filtered, e)
+			total = len(workspace)
+			if size > 0 {
+				if page-1 > total/size {
+					workspace = workspace[:0]
+				} else {
+					start := (page - 1) * size
+					workspace = workspace[start:min(start+size, total)]
 				}
+			} else {
+				size = total
 			}
-			items = filtered
-			total = len(allowed)
+			writeJSON(w, 200, map[string]any{"items": workspace, "total": total, "page": page, "page_size": size})
+			return
 		}
 		curSize := size
 		if curSize == 0 {
@@ -206,42 +211,14 @@ func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
 			return
 		}
+		req.Manager = caller.Manager
+		req.ApplicantName = caller.ApplicantName
 		created, err := store.CreateRequest(caller.TenantID, caller.UserID, caller.ActorService, requestIDFromRequest(r), req)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusCreated, created)
-	}))
-
-	mux.HandleFunc("POST /api/plugins-management/v1/requests/{id}/review", requireAuth(CapRequestReview)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
-		var body struct {
-			Decision                string   `json:"decision"`
-			ReviewNote              string   `json:"review_note"`
-			AllowedTools            []string `json:"allowed_tools,omitempty"`
-			ExpectedCatalogRevision int64    `json:"expected_catalog_revision,omitempty"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
-			return
-		}
-		updated, err := store.ReviewRequest(
-			caller.TenantID, caller.UserID, caller.ActorService, requestIDFromRequest(r),
-			r.PathValue("id"), body.Decision, body.ReviewNote, body.AllowedTools, body.ExpectedCatalogRevision,
-		)
-		if err != nil {
-			if errors.Is(err, ErrConflict) {
-				writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
-				return
-			}
-			if errors.Is(err, ErrNotFound) {
-				writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
-				return
-			}
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, updated)
 	}))
 
 	// A02 Shared Authorization Rules & Employee Permission Preview
@@ -355,13 +332,14 @@ func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
 	}))
 
 	// P02/P03/P04/P05: Enterprise Package Upload, Security Analysis, Mandatory Admin Approval & Revoke
-	mux.HandleFunc("GET /api/plugins-management/v1/packages/versions", requireAuth(CapCatalogRead, CapCatalogPublish, CapRequestReview)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
-		items, err := store.ListPackageVersions(caller.TenantID, strings.TrimSpace(r.URL.Query().Get("plugin_key")))
+	mux.HandleFunc("GET /api/plugins-management/v1/packages/versions", requireAuth(CapCatalogPublish, CapRequestReview)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
+		page, size := parsePageParams(r)
+		items, total, err := store.ListPackageVersions(caller.TenantID, strings.TrimSpace(r.URL.Query().Get("plugin_key")), r.URL.Query().Get("status"), page, size)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": len(items)})
+		writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total})
 	}))
 
 	mux.HandleFunc("POST /api/plugins-management/v1/packages/upload", requireAuth(CapCatalogPublish)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
@@ -375,7 +353,34 @@ func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "read body failed"})
 			return
 		}
-		ver, err := store.UploadPackageVersion(r.Context(), caller.TenantID, caller.UserID, caller.ActorService, requestIDFromRequest(r), kind, rawZip, updatePolicy)
+		if strings.Split(r.Header.Get("Content-Type"), ";")[0] == "application/json" {
+			client := &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+			kind, rawZip, err = prepareImport(r.Context(), client, rawZip)
+			if err != nil {
+				writeJSON(w, 400, map[string]string{"error": "请检查 Git 来源、版本或 MCP 配置。凭据仅允许 secret:// 引用，端点须为无查询参数的 HTTPS 地址。"})
+				return
+			}
+		}
+		manifest, _, _, _, validationErr := ValidateAndExtractPackage(kind, rawZip)
+		if validationErr != nil || (manifest.Import != nil && strings.Split(r.Header.Get("Content-Type"), ";")[0] != "application/json") {
+			writeJSON(w, 400, map[string]string{"error": "安装包无效或 ZIP 包含保留的导入元数据，请检查文件或使用快捷导入。"})
+			return
+		}
+		target := r.URL.Query().Get("target")
+		if target != "" && target != manifest.PluginKey {
+			writeJSON(w, 400, map[string]string{"error": "安装包与当前插件标识不一致。"})
+			return
+		}
+		existing, lookupErr := store.GetCatalogEntry(caller.TenantID, manifest.PluginKey)
+		if lookupErr != nil {
+			writeJSON(w, 500, map[string]string{"error": "无法核对插件目录。"})
+			return
+		}
+		if (target != "" && existing == nil) || (existing != nil && existing.Kind != manifest.Kind) {
+			writeJSON(w, 409, map[string]string{"error": "插件不存在或类型不一致，请刷新目录后重试。"})
+			return
+		}
+		ver, err := store.UploadPackageVersion(r.Context(), caller.TenantID, caller.UserID, caller.ActorService, requestIDFromRequest(r), kind, rawZip, updatePolicy, caller)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
@@ -390,28 +395,7 @@ func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
 			if errors.Is(err, ErrSecurityAnalyzerUnavailable) {
 				status = http.StatusBadGateway
 			}
-			writeJSON(w, status, map[string]any{"error": err.Error(), "version": ver})
-			return
-		}
-		writeJSON(w, http.StatusOK, ver)
-	}))
-
-	mux.HandleFunc("POST /api/plugins-management/v1/packages/{version_id}/review", requireAuth(CapRequestReview)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
-		var body struct {
-			Decision   string `json:"decision"`
-			ReviewNote string `json:"review_note"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
-			return
-		}
-		ver, err := store.ReviewPackageVersion(caller.TenantID, caller.UserID, caller.ActorService, requestIDFromRequest(r), r.PathValue("version_id"), body.Decision, body.ReviewNote, caller.Roles)
-		if err != nil {
-			if errors.Is(err, ErrConflict) {
-				writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
-				return
-			}
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			writeJSON(w, status, map[string]any{"error": "安全分析未完成，请检查模型运行凭据和路由后重试。", "version": ver})
 			return
 		}
 		writeJSON(w, http.StatusOK, ver)
@@ -427,56 +411,6 @@ func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"revoked": r.PathValue("plugin_key")})
-	}))
-
-	// F01/F02: Versioned Workflows & Instances
-	mux.HandleFunc("GET /api/plugins-management/v1/workflows/definitions", requireAuth(CapPolicyManage, CapRequestReview)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
-		bType := strings.TrimSpace(r.URL.Query().Get("business_type"))
-		if bType == "" {
-			bType = WorkflowBusinessPluginPublish
-		}
-		active, err := store.GetActiveWorkflowDefinition(caller.TenantID, bType)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, active)
-	}))
-
-	mux.HandleFunc("POST /api/plugins-management/v1/workflows/definitions", requireAuth(CapPolicyManage)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
-		var def WorkflowDefinition
-		if err := json.NewDecoder(r.Body).Decode(&def); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
-			return
-		}
-		saved, err := store.SaveWorkflowDraft(caller.TenantID, caller.UserID, requestIDFromRequest(r), def)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusCreated, saved)
-	}))
-
-	mux.HandleFunc("POST /api/plugins-management/v1/workflows/definitions/{id}/publish", requireAuth(CapPolicyManage)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
-		pub, err := store.PublishWorkflowDefinition(caller.TenantID, caller.UserID, requestIDFromRequest(r), r.PathValue("id"))
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, pub)
-	}))
-
-	mux.HandleFunc("GET /api/plugins-management/v1/workflows/instances/{id}", requireAuth(CapCatalogRead, CapRequestReview, CapPolicyManage)(func(w http.ResponseWriter, r *http.Request, caller CallerIdentity) {
-		inst, err := store.GetWorkflowInstance(caller.TenantID, r.PathValue("id"))
-		if err != nil {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
-			return
-		}
-		if !caller.HasAnyCapability(CapRequestReview, CapPolicyManage) && inst.SubmittedBy != caller.UserID {
-			writeAuthError(w, ErrForbidden)
-			return
-		}
-		writeJSON(w, http.StatusOK, inst)
 	}))
 
 	// H02: Audit Export with separate export capability
@@ -574,9 +508,9 @@ func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
 		}
 		correlated := CorrelateCrossServiceAudit(r.Context(), reqID, r.Header.Get("Authorization"))
 		writeJSON(w, http.StatusOK, map[string]any{
-			"request_id":      reqID,
-			"plugin_events":   localEvents,
-			"cross_service":   correlated,
+			"request_id":    reqID,
+			"plugin_events": localEvents,
+			"cross_service": correlated,
 		})
 	}))
 
@@ -602,6 +536,9 @@ func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
 	mux.HandleFunc("GET /api/plugins-management/v1/tenant/readiness", requireAuth(CapCatalogRead, CapPolicyManage)(func(w http.ResponseWriter, _ *http.Request, caller CallerIdentity) {
 		writeJSON(w, http.StatusOK, store.CheckTenantReadiness(caller.TenantID))
 	}))
+
+	mux.HandleFunc("POST /api/plugins-management/v1/packages/{plugin_key}/install", requireAuth(CapCatalogRead)(store.serveInstallation))
+	mux.HandleFunc("POST /api/plugins-management/v1/packages/{plugin_key}/invoke", requireAuth(CapCatalogRead)(store.serveInstallation))
 
 	// P05: Employee Package Distribution & Verified Download
 	mux.HandleFunc("GET /v1/distribution/packages", requireAuth(CapCatalogRead)(func(w http.ResponseWriter, _ *http.Request, caller CallerIdentity) {
@@ -657,10 +594,10 @@ func NewHandler(store *Store, verifier ...IdentityVerifier) http.Handler {
 		writeJSON(w, http.StatusOK, res)
 	}))
 
-	// Serve Source Owner Console Module assets (/praxis/modules/praxis-plugins/0.2.2/*)
+	// Serve Source Owner Console Module assets (/praxis/modules/praxis-plugins/0.3.4/*)
 	if sub, err := fs.Sub(embeddedAssets, "assets"); err == nil {
 		fileServer := http.FileServer(http.FS(sub))
-		mux.Handle("GET /praxis/modules/praxis-plugins/0.2.2/", http.StripPrefix("/praxis/modules/praxis-plugins/0.2.2/", fileServer))
+		mux.Handle("GET /praxis/modules/praxis-plugins/0.3.4/", http.StripPrefix("/praxis/modules/praxis-plugins/0.3.4/", fileServer))
 	}
 
 	return mux

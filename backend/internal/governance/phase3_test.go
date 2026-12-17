@@ -1,12 +1,11 @@
 package governance
 
 import (
-	"path/filepath"
 	"testing"
 )
 
 func TestPhase3WebToolsBidirectionalAuthzAndTenantInit(t *testing.T) {
-	store, err := NewStore(filepath.Join(t.TempDir(), "phase3.sqlite"))
+	store, err := NewStore(testDSN(t), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
