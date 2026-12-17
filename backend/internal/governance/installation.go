@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"verdent.ai/praxis-plugins/internal/observability"
 )
 
 type runtimeBinding struct {
@@ -56,10 +58,22 @@ func (s *Store) approved(c CallerIdentity, key, digest string) (PackageManifest,
 	}
 	data, meta, err := s.DownloadEmployeePackage(c.TenantID, key, c.SubjectContext())
 	if err != nil || digest != meta.PackageSHA256 {
+		observability.LogBizEvent(context.Background(), nil, slog.LevelWarn, "praxis-plugins", "plugin.approval.denied", map[string]any{
+			"tenant_id":  c.TenantID,
+			"user_id":    c.UserID,
+			"plugin_key": key,
+			"stage":      "download_or_digest_mismatch",
+		})
 		return PackageManifest{}, nil, ErrForbidden
 	}
 	manifest, files, _, sum, err := ValidateAndExtractPackage(meta.Kind, data)
 	if err != nil || sum != digest || manifest.Version != meta.Version || manifest.PluginKey != key {
+		observability.LogBizEvent(context.Background(), nil, slog.LevelWarn, "praxis-plugins", "plugin.approval.denied", map[string]any{
+			"tenant_id":  c.TenantID,
+			"user_id":    c.UserID,
+			"plugin_key": key,
+			"stage":      "manifest_validation",
+		})
 		return PackageManifest{}, nil, ErrConflict
 	}
 	return manifest, files, nil
