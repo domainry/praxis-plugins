@@ -5,6 +5,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -93,6 +94,36 @@ func NewHandler(store *Store, auth IdentityVerifier) http.Handler {
 	})
 	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "service": "praxis-plugins"})
+	})
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+		counts := map[string]int64{}
+		dbUp := 1
+		if store != nil && store.db != nil {
+			rows, err := store.db.QueryContext(r.Context(), `SELECT status, COUNT(*) FROM plugin_versions GROUP BY status`)
+			if err != nil {
+				dbUp = 0
+			} else {
+				defer rows.Close()
+				for rows.Next() {
+					var st string
+					var cnt int64
+					if rows.Scan(&st, &cnt) == nil {
+						counts[st] = cnt
+					}
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		var b strings.Builder
+		b.WriteString("# HELP praxis_plugins_up Whether praxis-plugins service is up.\n# TYPE praxis_plugins_up gauge\npraxis_plugins_up 1\n")
+		b.WriteString("# HELP praxis_plugins_database_up Whether praxis-plugins database is reachable.\n# TYPE praxis_plugins_database_up gauge\n")
+		fmt.Fprintf(&b, "praxis_plugins_database_up %d\n", dbUp)
+		b.WriteString("# HELP praxis_plugins_versions_total Plugin versions grouped by status.\n# TYPE praxis_plugins_versions_total gauge\n")
+		for st, cnt := range counts {
+			fmt.Fprintf(&b, "praxis_plugins_versions_total{status=%q} %d\n", st, cnt)
+		}
+		b.WriteString("# EOF\n")
+		_, _ = w.Write([]byte(b.String()))
 	})
 
 	// Admin & Employee Management APIs (/api/plugins-management/v1/*)
