@@ -382,6 +382,10 @@ func NewHandler(store *Store, auth IdentityVerifier) http.Handler {
 		}
 		ver, err := store.UploadPackageVersion(r.Context(), caller.TenantID, caller.UserID, caller.ActorService, requestIDFromRequest(r), kind, rawZip, updatePolicy, caller)
 		if err != nil {
+			if errors.Is(err, ErrVersionAlreadyExists) {
+				writeJSON(w, http.StatusConflict, map[string]any{"code": "version_already_exists", "error": "该插件版本已存在，请更换版本号或直接查看已导入列表。"})
+				return
+			}
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}

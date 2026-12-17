@@ -2149,11 +2149,16 @@ function mountPlugins(container, host, employee) {
                 field("文件类型", type),
                 field("更新方式", policy),
               ),
-          target &&
-            hint(types[target.kind] + " · 包内插件标识必须为 " + expected),
+          ...(target
+            ? [hint(types[target.kind] + " · 包内插件标识必须为 " + expected)]
+            : []),
           field("ZIP 文件", file),
           task("上传并分析", () => {
-            if (!file.files[0]) throw Error("请选择 ZIP 文件");
+            if (!file.files[0]) {
+              file.setAttribute("aria-invalid", "true");
+              throw Error("请选择 ZIP 文件");
+            }
+            file.removeAttribute("aria-invalid");
             return upload(
               {
                 file: file.files[0],
@@ -2173,16 +2178,34 @@ function mountPlugins(container, host, employee) {
             skill: "Skill · SKILL.md",
             mcp: "MCP · mcp.json",
           });
+        url.addEventListener("input", () => url.removeAttribute("aria-invalid"));
+        version.addEventListener("input", () => version.removeAttribute("aria-invalid"));
         form.append(
           field("公开 GitHub 仓库", url),
-          !target && field("根目录内容", type),
+          ...(!target ? [field("根目录内容", type)] : []),
           box(
             "pg-columns",
             field("分支、标签或提交", ref),
             field("版本", version),
           ),
           task("导入并分析", () => {
-            const repo = new URL(url.value.trim());
+            url.removeAttribute("aria-invalid");
+            version.removeAttribute("aria-invalid");
+            let repo;
+            try {
+              repo = new URL(url.value.trim());
+            } catch {
+              url.setAttribute("aria-invalid", "true");
+              throw Error("请输入以 https:// 开头的公开 GitHub 仓库地址。");
+            }
+            if (repo.protocol !== "https:") {
+              url.setAttribute("aria-invalid", "true");
+              throw Error("仅支持 https:// 开头的公开 GitHub 仓库地址。");
+            }
+            if (!version.value.trim()) {
+              version.setAttribute("aria-invalid", "true");
+              throw Error("请填写版本号，例如 1.0.0。");
+            }
             return upload({
               plugin_key:
                 expected ||
@@ -2205,19 +2228,31 @@ function mountPlugins(container, host, employee) {
           placeholder:
             '{"mcpServers":{"docs":{"url":"https://docs.example.org/mcp"}}}',
         });
+        input.addEventListener("input", () => input.removeAttribute("aria-invalid"));
+        version.addEventListener("input", () => version.removeAttribute("aria-invalid"));
         form.append(
           field("版本", version),
           field("单个 MCP 服务配置", input),
           hint("请求头和环境变量仅填写 secret:// 引用，请勿粘贴凭据。"),
           task("导入并分析", () => {
+            input.removeAttribute("aria-invalid");
+            version.removeAttribute("aria-invalid");
+            if (!version.value.trim()) {
+              version.setAttribute("aria-invalid", "true");
+              throw Error("请填写版本号，例如 1.0.0。");
+            }
             let parsed;
             try {
               parsed = JSON.parse(input.value);
             } catch {
+              input.setAttribute("aria-invalid", "true");
               throw Error("请检查 JSON 格式");
             }
             const entries = Object.entries(parsed?.mcpServers ?? parsed ?? {});
-            if (entries.length !== 1) throw Error("请一次导入一个 MCP 服务");
+            if (entries.length !== 1) {
+              input.setAttribute("aria-invalid", "true");
+              throw Error("请一次导入一个 MCP 服务");
+            }
             const [key, mcp] = entries[0];
             return upload({
               plugin_key: key,

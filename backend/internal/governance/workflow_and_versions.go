@@ -23,6 +23,8 @@ const (
 	WorkflowBusinessPluginPublish = "plugin_publish"
 )
 
+var ErrVersionAlreadyExists = errors.New("plugin version already exists")
+
 type WorkflowInstance struct {
 	ID                string `json:"id"`
 	TenantID          string `json:"tenant_id"`
@@ -200,7 +202,11 @@ func (s *Store) UploadPackageVersion(ctx context.Context, tenantID, actor, actor
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 1, $16)
 	`, ver.ID, tenantID, ver.PluginKey, ver.Version, ver.Kind, ver.SourceType, ver.Status, ver.UpdatePolicy,
 		ver.PackagePath, ver.PackageSHA256, marshalJSON(ver.Manifest, "{}"), ver.UploadedBy, ver.WorkflowInstID, now, now, baseCatRev); err != nil {
-		return PluginVersion{}, fmt.Errorf("version already exists or insert failed: %w", err)
+		msg := err.Error()
+		if strings.Contains(msg, "23505") || strings.Contains(msg, "duplicate key") || strings.Contains(msg, "UNIQUE constraint") {
+			return PluginVersion{}, ErrVersionAlreadyExists
+		}
+		return PluginVersion{}, errors.New("failed to save plugin version")
 	}
 
 	if _, err := tx.Exec(`
