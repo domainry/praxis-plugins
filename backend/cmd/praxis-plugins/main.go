@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"verdent.ai/praxis-plugins/internal/governance"
+	"verdent.ai/praxis-plugins/internal/observability"
 )
 
 func main() {
@@ -24,7 +25,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := http.ListenAndServe(addr, handler); err != nil {
+	if err := http.ListenAndServe(addr, observability.WrapHTTP("praxis-plugins", handler)); err != nil {
 		log.Fatalf("server exited: %v", err)
 	}
 }
