@@ -1,6 +1,7 @@
 package governance
 
 import (
+	"bytes"
 	"embed"
 	"encoding/csv"
 	"encoding/json"
@@ -12,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"verdent.ai/praxis-plugins/internal/observability"
 )
 
 func parsePageParams(r *http.Request) (int, int) {
@@ -122,6 +125,9 @@ func NewHandler(store *Store, auth IdentityVerifier) http.Handler {
 		for st, cnt := range counts {
 			fmt.Fprintf(&b, "praxis_plugins_versions_total{status=%q} %d\n", st, cnt)
 		}
+		var otlpBuf bytes.Buffer
+		observability.WriteOTLPMetrics(&otlpBuf, "praxis-plugins")
+		b.WriteString(otlpBuf.String())
 		b.WriteString("# EOF\n")
 		_, _ = w.Write([]byte(b.String()))
 	})
